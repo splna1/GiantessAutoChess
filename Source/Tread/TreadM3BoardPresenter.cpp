@@ -11,6 +11,11 @@
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "TreadM1MatchController.h"
 
 namespace
@@ -30,6 +35,83 @@ namespace
 	const TCHAR* EmissivePath = TEXT("/Game/Tread/City/Paris/Materials/M_Paris_Emissive.M_Paris_Emissive");
 	const TCHAR* CubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
 	constexpr float GrowSeconds = 1.4f;
+
+	// document/197: on Warsaw the 8x8 logical board is projected onto the 24 blue / amber / red ground cells.
+	FVector WarsawWorld[64];
+	bool WarsawValid[64] = {};
+	bool WarsawMode = false;
+
+	struct FWarsawCell
+	{
+		FString Id;
+		FString Zone;
+		FVector World;
+		float Yaw = 0.0f;
+		float W = 60.0f;
+		float H = 48.0f;
+	};
+
+	bool ReadWarsawCells(TArray<FWarsawCell>& Out)
+	{
+		const FString Path = FPaths::ProjectContentDir() / TEXT("Data/Generated/WarsawCells.json");
+		FString Text;
+		if (!FFileHelper::LoadFileToString(Text, *Path)) return false;
+		TArray<TSharedPtr<FJsonValue>> Rows;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
+		if (!FJsonSerializer::Deserialize(Reader, Rows)) return false;
+		for (const TSharedPtr<FJsonValue>& Value : Rows)
+		{
+			const TSharedPtr<FJsonObject> Row = Value->AsObject();
+			if (!Row.IsValid()) continue;
+			FWarsawCell Cell;
+			Cell.Id = Row->GetStringField(TEXT("id"));
+			Cell.Zone = Row->GetStringField(TEXT("zone"));
+			Cell.World = FVector(Row->GetNumberField(TEXT("x")) * 100.0f, Row->GetNumberField(TEXT("y")) * 100.0f, 0.0f);
+			Cell.Yaw = Row->GetNumberField(TEXT("yaw"));
+			Cell.W = Row->GetNumberField(TEXT("w"));
+			Cell.H = Row->GetNumberField(TEXT("h"));
+			Out.Add(Cell);
+		}
+		return Out.Num() > 0;
+	}
+
+	void MapWarsawBoard()
+	{
+		for (int32 Index = 0; Index < 64; ++Index) WarsawValid[Index] = false;
+		TArray<FWarsawCell> Cells;
+		if (!ReadWarsawCells(Cells)) return;
+		TArray<FVector> Blue;
+		TArray<FVector> Red;
+		for (const FWarsawCell& Cell : Cells)
+		{
+			if (Cell.Zone == TEXT("player")) Blue.Add(Cell.World);
+			else if (Cell.Zone == TEXT("enemy")) Red.Add(Cell.World);
+		}
+		Blue.Sort([](const FVector& A, const FVector& B) { return A.Y == B.Y ? A.X < B.X : A.Y < B.Y; });
+		Red.Sort([](const FVector& A, const FVector& B) { return A.Y == B.Y ? A.X < B.X : A.Y < B.Y; });
+		// Player owns the bottom half of the logical board, enemy the top half; round-robin over the 9 cells of a side.
+		for (int32 Y = 7; Y >= 4 && Blue.Num() > 0; --Y)
+		{
+			for (int32 X = 0; X < 8; ++X)
+			{
+				const int32 Index = Y * 8 + X;
+				const int32 Slot = (7 - Y) * 8 + X;
+				WarsawWorld[Index] = Blue[Slot % Blue.Num()];
+				WarsawValid[Index] = true;
+			}
+		}
+		for (int32 Y = 0; Y < 4 && Red.Num() > 0; ++Y)
+		{
+			for (int32 X = 0; X < 8; ++X)
+			{
+				const int32 Index = Y * 8 + X;
+				const int32 Slot = Y * 8 + X;
+				WarsawWorld[Index] = Red[Slot % Red.Num()];
+				WarsawValid[Index] = true;
+			}
+		}
+		WarsawMode = true;
+	}
 }
 
 ATreadM3BoardPresenter::ATreadM3BoardPresenter()
@@ -38,14 +120,34 @@ ATreadM3BoardPresenter::ATreadM3BoardPresenter()
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 }
 
+float ATreadM3BoardPresenter::CellCm = 20000.0f;
+FVector ATreadM3BoardPresenter::BoardOrigin = FVector::ZeroVector;
+
 FVector ATreadM3BoardPresenter::UiCellToWorld(FIntPoint UiCell, float Z)
 {
-	return FVector((3.5f - UiCell.Y) * CellCm, (UiCell.X - 3.5f) * CellCm, Z);
+	const int32 Index = UiCell.Y * 8 + UiCell.X;
+	if (WarsawMode && WarsawValid[Index])
+	{
+		return WarsawWorld[Index] + FVector(0.0f, 0.0f, Z);
+	}
+	return BoardOrigin + FVector((3.5f - UiCell.Y) * CellCm, (UiCell.X - 3.5f) * CellCm, Z);
 }
 
 void ATreadM3BoardPresenter::BeginPlay()
 {
 	Super::BeginPlay();
+	WarsawMode = false;
+	for (int32 Index = 0; Index < 64; ++Index) WarsawValid[Index] = false;
+	// document/196: Warsaw is a compact 614 x 681 m city board; an 8x8 grid at the Paris 200 m cell size would cover
+	// 1.6 km and put every unit outside the frame. 80 m cells fill the 24 deployment cells area instead.
+	if (GetWorld() && GetWorld()->GetMapName().Contains(TEXT("M2_Warsaw")))
+	{
+		CellCm = 8000.0f;
+		UnitScaleFactor = 0.62f;
+		// Midpoint of the 24 cell centers (x 349..-331 m, y -307..307 m) in UE centimetres.
+		BoardOrigin = FVector(900.0f, 0.0f, 0.0f);
+		MapWarsawBoard();
+	}
 	for (TActorIterator<ATreadM1MatchController> It(GetWorld()); It; ++It) { Controller = *It; break; }
 	FindTemplates();
 	// document/12: with a presenter on the board the controller resolves at battle start and keeps the Battle
@@ -462,8 +564,29 @@ bool ATreadM3BoardPresenter::ViewportPixelToUiCell(const APlayerController* PC, 
 	const float T = (GroundZ - Origin.Z) / Dir.Z;
 	if (T <= 0.0f) return false;
 	const FVector Hit = Origin + Dir * T;
-	const int32 Col = FMath::FloorToInt(Hit.Y / CellCm + 4.0f);
-	const int32 RowFromTop = FMath::FloorToInt(4.0f - Hit.X / CellCm);
+	if (WarsawMode)
+	{
+		// Nearest of the 24 ground cells; the logical cell mapping is many-to-one, so return the first logical cell
+		// that lands on that physical marker.
+		int32 BestIndex = -1;
+		float BestDistSq = TNumericLimits<float>::Max();
+		for (int32 Index = 0; Index < 64; ++Index)
+		{
+			if (!WarsawValid[Index]) continue;
+			const float DistSq = FVector::DistSquared2D(Hit, WarsawWorld[Index]);
+			if (DistSq < BestDistSq)
+			{
+				BestDistSq = DistSq;
+				BestIndex = Index;
+			}
+		}
+		if (BestIndex < 0 || BestDistSq > FMath::Square(7000.0f)) return false;
+		OutCell = FIntPoint(BestIndex % 8, BestIndex / 8);
+		return true;
+	}
+	const FVector Local = Hit - BoardOrigin;
+	const int32 Col = FMath::FloorToInt(Local.Y / CellCm + 4.0f);
+	const int32 RowFromTop = FMath::FloorToInt(4.0f - Local.X / CellCm);
 	if (Col < 0 || Col > 7 || RowFromTop < 0 || RowFromTop > 7) return false;
 	OutCell = FIntPoint(Col, RowFromTop);
 	return true;
@@ -474,14 +597,40 @@ bool ATreadM3BoardPresenter::ProjectBoardRect(const APlayerController* PC, FVect
 	if (!PC) return false;
 	OutMin = FVector2D(1e9f, 1e9f);
 	OutMax = FVector2D(-1e9f, -1e9f);
+	if (WarsawMode)
+	{
+		for (int32 Index = 0; Index < 64; ++Index)
+		{
+			if (!WarsawValid[Index]) continue;
+			FVector2D P;
+			if (!UGameplayStatics::ProjectWorldToScreen(PC, WarsawWorld[Index] + FVector(0.0f, 0.0f, GroundZ), P)) return false;
+			OutMin = FVector2D(FMath::Min(OutMin.X, P.X), FMath::Min(OutMin.Y, P.Y));
+			OutMax = FVector2D(FMath::Max(OutMax.X, P.X), FMath::Max(OutMax.Y, P.Y));
+		}
+		return true;
+	}
 	const float H = 4.0f * CellCm;
-	for (const FVector& Corner : {FVector(-H, -H, GroundZ), FVector(-H, H, GroundZ), FVector(H, -H, GroundZ), FVector(H, H, GroundZ)})
+	for (const FVector& Corner : {BoardOrigin + FVector(-H, -H, GroundZ), BoardOrigin + FVector(-H, H, GroundZ),
+		BoardOrigin + FVector(H, -H, GroundZ), BoardOrigin + FVector(H, H, GroundZ)})
 	{
 		FVector2D P;
 		if (!UGameplayStatics::ProjectWorldToScreen(PC, Corner, P)) return false;
 		OutMin = FVector2D(FMath::Min(OutMin.X, P.X), FMath::Min(OutMin.Y, P.Y));
 		OutMax = FVector2D(FMath::Max(OutMax.X, P.X), FMath::Max(OutMax.Y, P.Y));
 	}
+	return true;
+}
+
+bool ATreadM3BoardPresenter::GetRowQuad(int32 Row, TArray<FVector>& OutCorners) const
+{
+	OutCorners.Reset();
+	if (WarsawMode || Row < 0 || Row > 7) return false;
+	// UI row Y spans world X (3.5 - Y +- 0.5) * CellCm; the eight columns span world Y -4..+4 cells.
+	const float Top = (4.0f - Row) * CellCm;
+	const float Bottom = (3.0f - Row) * CellCm;
+	const float Half = 4.0f * CellCm;
+	OutCorners = {BoardOrigin + FVector(Top, -Half, GroundZ), BoardOrigin + FVector(Top, Half, GroundZ),
+		BoardOrigin + FVector(Bottom, Half, GroundZ), BoardOrigin + FVector(Bottom, -Half, GroundZ)};
 	return true;
 }
 
@@ -499,9 +648,16 @@ void ATreadM3BoardPresenter::GetAnchors(TArray<FTreadM3UnitAnchor>& Out) const
 		A.UiCell = V.UiCell;
 		const float K = V.Body ? V.Body->GetComponentScale().X / FMath::Max(BaseScale, KINDA_SMALL_NUMBER) : 1.0f;
 		A.HeadWorld = UiCellToWorld(V.UiCell, GroundZ + UnitHeightCm * K * 1.04f);
+		A.FootWorld = UiCellToWorld(V.UiCell, GroundZ);
+		if (V.HealthMax > 0)
+		{
+			A.Health = V.Health;
+			A.HealthMax = V.HealthMax;
+		}
 		if (V.bBattle)
 		{
 			A.HeadWorld = FVector(V.Pos.X, V.Pos.Y, GroundZ + UnitHeightCm * K * 1.04f);
+			A.FootWorld = FVector(V.Pos.X, V.Pos.Y, GroundZ);
 			A.bDead = V.bDead;
 			const float SkillSec = Timing(TEXT("skillLabelSec"), 2.4f);
 			A.SkillAge01 = FMath::Clamp((BattleClock - V.SkillAt) / SkillSec, 0.0f, 1.0f);

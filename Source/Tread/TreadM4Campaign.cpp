@@ -19,6 +19,8 @@ const FTreadM4CampaignStage* ATreadM1MatchController::ActiveCampaignStage() cons
 
 const FTreadM4ScriptedOpponent* ATreadM1MatchController::ScriptedOpponentForRound() const
 {
+	// document/251: the hidden stage runs in campaign and free matches alike.
+	if (MatchState.RoundType == ETreadM1RoundType::Hidden) return HiddenOpponentForRound();
 	const FTreadM4CampaignStage* Stage = ActiveCampaignStage();
 	if (!Stage) return nullptr;
 	if (MatchState.RoundType == ETreadM1RoundType::PvE) return PactData->FindGarrison(MatchState.RoundIndex);
@@ -36,7 +38,7 @@ void ATreadM1MatchController::BuildScriptedOpponent(const FTreadM4ScriptedOppone
 	ScriptedState = FTreadM1PlayerState();
 	ScriptedState.PlayerId = ScriptedPlayerId;
 	ScriptedState.DisplayName = Def.DisplayName;
-	ScriptedState.Level = Stage ? Stage->AiLevel * 2 : 2;
+	ScriptedState.Level = Def.Kind == TEXT("Hidden") ? 8 : (Stage ? Stage->AiLevel * 2 : 2);
 	TArray<FString> Characters = Def.UnitCharacters;
 	TArray<int32> Stars = Def.UnitStars;
 	if (Def.Kind == TEXT("Garrison") && Stage && !Def.ExtraUnitCharacterId.IsEmpty())
@@ -68,7 +70,7 @@ void ATreadM1MatchController::BuildScriptedOpponent(const FTreadM4ScriptedOppone
 	MatchState.ScriptedOpponentId = Def.OpponentId;
 	MatchState.ScriptedOpponentName = Def.DisplayName;
 	MatchState.ScriptedOpponentUnits = ScriptedState.BoardUnits;
-	if (Def.Kind == TEXT("Leader"))
+	if (Def.Kind == TEXT("Leader") || Def.Kind == TEXT("Hidden"))
 	{
 		MatchState.ScriptedOpponentMaxHealth = Def.Health;
 		MatchState.ScriptedOpponentHealth = Def.Health;
@@ -103,6 +105,12 @@ void ATreadM1MatchController::SaveCampaignProgress() const
 
 void ATreadM1MatchController::RecordCampaignResult()
 {
+	if (MatchState.bHiddenStageUnlocked)
+	{
+		// document/251: the conquest was recorded when the hidden stage opened; its own outcome never takes it back.
+		MatchState.HiddenStageResult = MatchState.HiddenRoundsWon >= GetHiddenRoundCount() ? TEXT("Cleared") : TEXT("Partial");
+		return;
+	}
 	if (!ActiveCampaignStage()) return;
 	const FTreadM1PlayerState* Human = FindPlayer(TEXT("P0"));
 	RankPlayers();
@@ -230,4 +238,81 @@ FString ATreadM1MatchController::FinishCampaignForTest(bool bWon)
 	RecordCampaignResult();
 	SetPhase(ETreadM1Phase::GameOver);
 	return MatchState.CampaignResult;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// document/251: hidden stage. Players found 12 rounds too short; after a won base match whose total active pact
+// layers reach LeaderRounds.json hiddenStage.unlockLayers (799, the owner's number; Stronghold-Protocol uses 350 in
+// single play), the match goes on for three high-difficulty rounds against scripted hidden bosses. The base result
+// (campaign conquest) is saved before the hidden stage starts, so losing there costs nothing already won.
+
+int32 ATreadM1MatchController::GetTotalPactLayers(const FString& PlayerId) const
+{
+	const FTreadM1PlayerState* Player = FindPlayer(PlayerId);
+	if (!Player) return 0;
+	int32 Total = 0;
+	for (const FTreadM2PactProgress& Progress : Player->Pacts)
+	{
+		if (Progress.bActive) Total += FMath::Max(0, Progress.Stacks);
+	}
+	return Total;
+}
+
+int32 ATreadM1MatchController::GetHiddenUnlockLayers() const
+{
+	return PactData.IsValid() ? FMath::Max(1, PactData->HiddenUnlockLayers) : 799;
+}
+
+int32 ATreadM1MatchController::GetHiddenRoundCount() const
+{
+	return PactData.IsValid() ? PactData->HiddenBosses.Num() : 0;
+}
+
+const FTreadM4ScriptedOpponent* ATreadM1MatchController::HiddenOpponentForRound() const
+{
+	if (!PactData.IsValid() || !MatchState.bHiddenStageUnlocked) return nullptr;
+	return PactData->FindHiddenBoss(MatchState.RoundIndex - MatchState.HiddenStartRound + 1);
+}
+
+bool ATreadM1MatchController::TryUnlockHiddenStage()
+{
+	if (MatchState.bHiddenStageUnlocked || GetHiddenRoundCount() <= 0) return false;
+	const FTreadM1PlayerState* Human = FindPlayer(TEXT("P0"));
+	if (!Human || Human->bIsEliminated) return false;
+	RankPlayers();
+	const int32 PactLayers = GetTotalPactLayers(Human->PlayerId);
+	MatchState.HiddenUnlockLayers = PactLayers;
+	if (Human->Rank != 1 || PactLayers < GetHiddenUnlockLayers())
+	{
+		UE_LOG(LogTemp, Display, TEXT("Tread hidden stage: locked (rank %d, layers %d / %d)"), Human->Rank, PactLayers, GetHiddenUnlockLayers());
+		return false;
+	}
+	// Bank the base result first: the campaign stage counts as conquered whatever happens in the hidden rounds.
+	RecordCampaignResult();
+	MatchState.bHiddenStageUnlocked = true;
+	MatchState.HiddenStartRound = MatchState.RoundIndex + 1;
+	MatchState.TotalRounds = MatchState.RoundIndex + GetHiddenRoundCount();
+	MatchState.HiddenRoundsWon = 0;
+	UE_LOG(LogTemp, Display, TEXT("Tread hidden stage: unlocked at round %d with %d layers (rounds %d-%d)"),
+		MatchState.RoundIndex, PactLayers, MatchState.HiddenStartRound, MatchState.TotalRounds);
+	return true;
+}
+
+void ATreadM1MatchController::SeedPactLayersForTest(const FString& PlayerId, int32 TotalLayers)
+{
+	FTreadM1PlayerState* Player = FindPlayer(PlayerId);
+	if (!Player || TotalLayers <= 0) return;
+	TArray<FTreadM2PactProgress*> Active;
+	for (FTreadM2PactProgress& Progress : Player->Pacts) if (Progress.bActive) Active.Add(&Progress);
+	if (Active.Num() == 0) return;
+	const int32 Cap = PactData.IsValid() ? PactData->StackCap : 999;
+	int32 Left = TotalLayers - GetTotalPactLayers(PlayerId);
+	for (int32 Index = 0; Left > 0 && Index < Active.Num(); ++Index)
+	{
+		const int32 Share = FMath::Min(Cap - Active[Index]->Stacks, FMath::DivideAndRoundUp(Left, Active.Num() - Index));
+		if (Share <= 0) continue;
+		Active[Index]->Stacks += Share;
+		Left -= Share;
+	}
+	OnStateChanged.Broadcast();
 }

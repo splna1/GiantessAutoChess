@@ -251,6 +251,35 @@ public:
 	int32 RewardTierCap(const FTreadM1PlayerState& Player) const;
 	FTreadM1CommandResult ChooseReward(const FString& PlayerId, int32 Index, const FString& RequestId = TEXT(""));
 
+	/** document/251: Stronghold-Protocol merge reward. Claim operator Index of the waiting offer (free; needs a bench slot). */
+	UFUNCTION(BlueprintCallable, Category = "N1|Economy")
+	FTreadM1CommandResult ChooseUnitReward(const FString& PlayerId, int32 Index, const FString& RequestId = TEXT(""));
+	/** Tier the next merge reward rolls at: 调度中心 level + 1, capped at 6. */
+	int32 UnitRewardTier(const FTreadM1PlayerState& Player) const;
+
+	/** document/251: sum of the stacks (layers) of the player's active pacts; the hidden-stage unlock reads it. */
+	UFUNCTION(BlueprintPure, Category = "Hidden|Stage")
+	int32 GetTotalPactLayers(const FString& PlayerId) const;
+	/** Layers needed after the base match to unlock the hidden stage (LeaderRounds.json hiddenStage.unlockLayers). */
+	UFUNCTION(BlueprintPure, Category = "Hidden|Stage")
+	int32 GetHiddenUnlockLayers() const;
+	UFUNCTION(BlueprintPure, Category = "Hidden|Stage")
+	int32 GetHiddenRoundCount() const;
+	UFUNCTION(BlueprintPure, Category = "Hidden|Stage")
+	bool IsHiddenRound() const { return MatchState.RoundType == ETreadM1RoundType::Hidden; }
+	/** Test hook: lift every active pact of the player to enough layers for the hidden stage. */
+	UFUNCTION(BlueprintCallable, Category = "Hidden|Test")
+	void SeedPactLayersForTest(const FString& PlayerId, int32 TotalLayers);
+
+	/** document/251: front row = the occupied row nearest the board centre (player Y=4 side, enemy Y=3 side). */
+	static bool IsFrontRowCell(const FIntPoint& Cell, bool bEnemySide);
+	/** Max battle health of a unit as the battle resolver builds it (shown on the HUD before the battle). */
+	UFUNCTION(BlueprintPure, Category = "Battle|HUD")
+	int32 GetUnitMaxHealth(const FString& PlayerId, const FString& UnitInstanceId) const;
+	/** Battle health left (absolute) once the battle has been resolved; -1 when unknown. */
+	UFUNCTION(BlueprintPure, Category = "Battle|HUD")
+	int32 GetUnitBattleHealth(const FString& UnitInstanceId) const;
+
 	UFUNCTION(BlueprintPure, Category = "M2|Pact")
 	TArray<FTreadM2PactProgress> GetPactProgress(const FString& PlayerId) const;
 
@@ -323,6 +352,10 @@ public:
 
 	/** M4: the loaded card (roster, pacts, traits, stats) or nullptr. */
 	const FTreadM2Card* FindCardData(const FString& CharacterId) const { return PactData.IsValid() ? PactData->FindCard(CharacterId) : nullptr; }
+	/** document/251: pact definition for the HUD's pact detail panel. */
+	const FTreadM2PactDef* FindPactData(const FString& PactId) const { return PactData.IsValid() ? PactData->FindPact(PactId) : nullptr; }
+	/** document/251: the scripted side of the current campaign / hidden battle (empty outside those rounds). */
+	const FTreadM1PlayerState& GetScriptedState() const { return ScriptedState; }
 
 	/** N1: current 调度中心 upgrade price for a player (0 at max level). */
 	UFUNCTION(BlueprintPure, Category = "N1|Economy")
@@ -396,6 +429,12 @@ private:
 	void LoadCampaignProgress();
 	void SaveCampaignProgress() const;
 	void RecordCampaignResult();
+	/** document/251: after the base match, open the hidden stage when the human qualifies; true if it opened. */
+	bool TryUnlockHiddenStage();
+	const FTreadM4ScriptedOpponent* HiddenOpponentForRound() const;
+	/** Rolls the next waiting merge reward into UnitRewardOffer when none is shown. */
+	void RollUnitRewardOffer(FTreadM1PlayerState& Player);
+	void QueueUnitReward(FTreadM1PlayerState& Player);
 	int32 ApplyDamageTaken(const FTreadM1PlayerState& Player, int32 Damage) const;
 	/** The scripted side of R1-R2 / R12 campaign battles; never in MatchState.Players. */
 	FTreadM1PlayerState ScriptedState;
@@ -517,6 +556,19 @@ private:
 	bool TryMiracleFreeRefresh(FTreadM1PlayerState& Player);
 	void ApplyYanSummon(FTreadM1PlayerState& Player, TArray<int32>& Health, TArray<FTreadM2UnitCombat>& Combat);
 
+	/** document/193 strategy rewrites (matched by op, not band id). */
+	const FTreadM2Effect* FindStrategyOp(const FTreadM1PlayerState& Player, const TCHAR* Op) const;
+	/** 鸭爵 (decision 1, plan b): plant a low-HP bounty unit on the opponent's board; returns its board index or INDEX_NONE. */
+	int32 ApplyDucklordBounty(FTreadM1PlayerState& BountyOwner, FTreadM1PlayerState& Opponent, FTreadM2BattleSide& OpponentSide);
+	/** 杜宾 (decision 2): the bet is active this round when the strategy says so (fromRound / everyRounds). */
+	bool CoachBetActiveThisRound(const FTreadM1PlayerState& Player) const;
+	/** 杜宾: the active side fights its next battle with (1 - handicap) of its health. */
+	void ApplyCoachBetHandicap(FTreadM2BattleSide& Side, const FTreadM2Effect& Effect);
+	/** Touch (doc 193 A4): elite-count health boost at battle start (≥2 elites → +10%, +2%/elite, cap +20%). */
+	void ApplyEliteHealthBoost(FTreadM2BattleSide& Side, const FTreadM1PlayerState& Player);
+	/** 桑葚 (doc 193 B5, simplified): opening shield on the front row (smallest BoardCell.Y among live units). */
+	void ApplyFrontlineShield(FTreadM2BattleSide& Side, const FTreadM1PlayerState& Player);
+
 	/** 阿戈尔 [3]: each 阿戈尔 unit devours the unit one cell in front of it (right = front) at battle start. */
 	void ApplyAgirDevour(FTreadM1PlayerState& Player, TArray<int32>& Health, TArray<FTreadM2UnitCombat>& Combat);
 	void StripSummons(FTreadM1PlayerState& Player);
@@ -565,6 +617,10 @@ private:
 	int32 BattleSummonSerial = 0;
 	/** 0..1 bars for the HUD squad panel, keyed by unit instance id. */
 	TMap<FString, float> BattleUnitHealth;
+	/** document/251: absolute health and max health per unit for the HUD numbers, set by the resolver. */
+	TMap<FString, int32> BattleUnitHealthAbs;
+	TMap<FString, int32> BattleUnitHealthMax;
+	void NoteBattleHealth(const FTreadM2BattleSide& Side, int32 Index);
 	TMap<FString, float> BattleUnitSpMax;
 	/** Advances the SP trickle and the HUD bars once per battle exchange (document/168). */
 	void HandleBattleExchange(float Seconds);

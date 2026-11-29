@@ -14,6 +14,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 
 namespace
 {
@@ -31,7 +33,7 @@ namespace
 		return Sum / Values.Num();
 	}
 
-	float Percentile(TArray<float> Values, float Fraction)
+	float PerfPercentile(TArray<float> Values, float Fraction)
 	{
 		if (Values.Num() == 0)
 		{
@@ -52,6 +54,13 @@ ATreadM0PerfActor::ATreadM0PerfActor()
 void ATreadM0PerfActor::BeginPlay()
 {
 	Super::BeginPlay();
+	// document/210: a big uncooked level (Warsaw: textures, mesh distance fields) is still preparing for the first
+	// ~30 s, so the default 3 s warm-up sampled the loading hitch instead of the steady state.  Override both
+	// windows from the command line when a launch needs a longer warm-up: -TreadPerfWarmup=40 -TreadPerfSample=20
+	const TCHAR* Cmd = FCommandLine::Get();
+	FParse::Value(Cmd, TEXT("TreadPerfWarmup="), WarmupSeconds);
+	FParse::Value(Cmd, TEXT("TreadPerfSample="), SampleSeconds);
+	UE_LOG(LogTemp, Log, TEXT("[Perf] warm-up %.1f s, sample %.1f s"), WarmupSeconds, SampleSeconds);
 	if (GEngine && GetWorld())
 	{
 		GEngine->Exec(GetWorld(), TEXT("StartFPSChart M0_Paris_1080p"));
@@ -87,7 +96,7 @@ void ATreadM0PerfActor::Tick(float DeltaSeconds)
 void ATreadM0PerfActor::WriteReport()
 {
 	const float AverageFrameMs = Average(FrameTimesMs);
-	const float OnePercentLowFrameMs = Percentile(FrameTimesMs, 0.99f);
+	const float OnePercentLowFrameMs = PerfPercentile(FrameTimesMs, 0.99f);
 	const FPlatformMemoryStats Memory = FPlatformMemory::GetStats();
 	FTextureMemoryStats TextureMemory;
 	RHIGetTextureMemoryStats(TextureMemory);
@@ -106,9 +115,9 @@ void ATreadM0PerfActor::WriteReport()
 	Root->SetNumberField(TEXT("average_render_ms"), Average(RenderTimesMs));
 	Root->SetNumberField(TEXT("average_gpu_ms"), Average(GpuTimesMs));
 	Root->SetNumberField(TEXT("peak_gpu_ms"), GpuTimesMs.Num() ? *Algo::MaxElement(GpuTimesMs) : 0.0f);
-	Root->SetNumberField(TEXT("p50_frame_ms"), Percentile(FrameTimesMs, 0.50f));
-	Root->SetNumberField(TEXT("p95_frame_ms"), Percentile(FrameTimesMs, 0.95f));
-	Root->SetNumberField(TEXT("p99_frame_ms"), Percentile(FrameTimesMs, 0.99f));
+	Root->SetNumberField(TEXT("p50_frame_ms"), PerfPercentile(FrameTimesMs, 0.50f));
+	Root->SetNumberField(TEXT("p95_frame_ms"), PerfPercentile(FrameTimesMs, 0.95f));
+	Root->SetNumberField(TEXT("p99_frame_ms"), PerfPercentile(FrameTimesMs, 0.99f));
 	int32 Over20 = 0;
 	int32 Over25 = 0;
 	for (const float FrameMs : FrameTimesMs)

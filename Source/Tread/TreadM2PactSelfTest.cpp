@@ -346,6 +346,43 @@ bool ATreadM1MatchController::RunM2PactSelfTest(const FString& OutputPath)
 		Check(TEXT("harmonyCountsActiveCorePlusOne"), bHarmony);
 	}
 
+	// C2. document/193 (A5): Pith's strategy counts as an extra 调和 member without any harmony card on board.
+	{
+		const FTreadM2StrategyBus* PithStrat = nullptr;
+		for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+		{
+			for (const FTreadM2StrategyEffect& E : Bus.Effects)
+			{
+				if (E.Effect.Op == TEXT("GrantHarmonyUnit")) { PithStrat = &Bus; break; }
+			}
+			if (PithStrat) break;
+		}
+		FTreadM1PlayerState& Player = MatchState.Players[1];
+		ClearFixture(Player);
+		Player.InitialStrategyId = PithStrat ? PithStrat->StrategyId : TEXT("");
+		FString CorePact;
+		for (const FTreadM2PactDef& Def : PactData->Pacts)
+		{
+			if (Def.Kind == TEXT("Core") && Def.Thresholds.Num() >= 2 && Members(Def.PactId).Num() >= Def.Thresholds[1] - 1) { CorePact = Def.PactId; break; }
+		}
+		const FTreadM2PactDef* Core = PactData->FindPact(CorePact);
+		bool bPith = PithStrat && Core != nullptr;
+		if (bPith)
+		{
+			const TArray<FString> CoreMembers = Members(CorePact);
+			for (int32 Index = 0; Index < Core->Thresholds[1] - 1; ++Index)
+			{
+				Inject(Player, CoreMembers[Index], FIntPoint(Index % 8, 4 + Index / 8));
+			}
+			RecomputePacts(Player);
+			const FTreadM2PactProgress& After = Progress(TEXT("P1"), CorePact);
+			// document/193: with no harmony card on the field, the Pith strategy alone contributes +1.
+			bPith &= After.HarmonyBonus >= 1 && After.Count == Core->Thresholds[1] - 1 + After.HarmonyBonus;
+		}
+		Player.InitialStrategyId.Reset();
+		Check(TEXT("pithHarmonyCountsExtra"), bPith);
+	}
+
 	// ------------------------------------------------------------------ D. bench counting
 	{
 		FTreadM1PlayerState& Player = MatchState.Players[1];
@@ -721,7 +758,10 @@ bool ATreadM1MatchController::RunM2PactSelfTest(const FString& OutputPath)
 		const int32 Pending = P0.PendingTraitIncome;
 		const int32 FundsBeforeSettle = P0.Funds;
 		const bool bResolved = ResolveBattle(TEXT("m2-resolve-r1")).bAccepted;
-		const int32 Kept = HasN1Economy() && PactData->Economy.bLeftoverFundsLost && !P0.Flags.Contains(TEXT("flag:CarryOverFunds")) ? 0 : FundsBeforeSettle;
+		// document/193 (decision 3): 坎诺特 carries over at most 5 funds (interest removed).
+		const int32 Kept = HasN1Economy() && PactData->Economy.bLeftoverFundsLost
+			? (P0.Flags.Contains(TEXT("flag:CarryOverFunds")) ? FMath::Min(FundsBeforeSettle, 5) : 0)
+			: FundsBeforeSettle;
 		ScenarioCheck(TEXT("pendingTraitIncomePaidAtSettlement"), bResolved && P0.LastSettlementIncome.Other == Pending && P0.PendingTraitIncome == 0 &&
 			P0.Funds == Kept + P0.LastSettlementIncome.Base + P0.LastSettlementIncome.Interest + P0.LastSettlementIncome.Streak + Pending);
 		From = MatchState.TraitLog.Num();
@@ -971,6 +1011,136 @@ bool ATreadM1MatchController::RunM2PactSelfTest(const FString& OutputPath)
 			return Unit.UnitInstanceId.StartsWith(TEXT("SUMMON_"));
 		});
 		Check(TEXT("yanSummonOneThenTwoAndStripped"), YanAfterSix == 1 && YanAfterNine == 2 && bSummonsGone);
+
+		// G3b. document/193 (decision 1, plan b): 鸭爵 plants a 10-HP bounty unit on the opponent's board from
+		// round 5 (and not before). The unit is a copy of the opponent's cheapest, so the presentation has a mesh.
+		const int32 SavedRound193 = MatchState.RoundIndex;
+		const FTreadM2StrategyBus* DuckStrategy = nullptr;
+		for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+		{
+			for (const FTreadM2StrategyEffect& E : Bus.Effects)
+			{
+				if (E.Effect.Op == TEXT("DucklordBounty")) { DuckStrategy = &Bus; break; }
+			}
+			if (DuckStrategy) break;
+		}
+		FTreadM1PlayerState& DuckOwner = MatchState.Players[0];
+		const FString SavedStrategy0 = DuckOwner.InitialStrategyId;
+		DuckOwner.InitialStrategyId = DuckStrategy ? DuckStrategy->StrategyId : TEXT("");
+		MatchState.RoundIndex = 5;
+		FTreadM2BattleSide DuckOppSide;
+		BuildBattleSide(DuckOppSide, PlayerY);  // PlayerY still holds the 6 炎 units from G3.
+		const int32 DuckOppBefore = PlayerY.BoardUnits.Num();
+		BattleSummonSerial = 0;
+		const int32 DuckIdx = ApplyDucklordBounty(DuckOwner, PlayerY, DuckOppSide);
+		const bool bDuckPlanted = DuckIdx != INDEX_NONE && PlayerY.BoardUnits.Num() == DuckOppBefore + 1
+			&& PlayerY.BoardUnits.Last().UnitInstanceId.StartsWith(TEXT("SUMMON_duck_"))
+			&& DuckOppSide.Health.IsValidIndex(DuckIdx) && DuckOppSide.Health[DuckIdx] == 10;
+		// Before round 5 nothing is planted (use a throwaway copy so PlayerY stays clean for G4's ClearFixture).
+		FTreadM1PlayerState DuckOppEarly = PlayerY;
+		StripSummons(DuckOppEarly);
+		MatchState.RoundIndex = 4;
+		FTreadM2BattleSide DuckEarlySide;
+		BuildBattleSide(DuckEarlySide, DuckOppEarly);
+		const int32 DuckEarlyIdx = ApplyDucklordBounty(DuckOwner, DuckOppEarly, DuckEarlySide);
+		StripSummons(PlayerY);  // drop the planted bounty so G4 starts clean.
+		Check(TEXT("ducklordBountyPlantsFromRoundFive"), bDuckPlanted && DuckEarlyIdx == INDEX_NONE);
+
+		// G3c. document/193 (decision 2): 杜宾's bet is active from round 2 every 2 rounds, and the handicap
+		// cuts a side's health (and MaxHealth, so regen does not undo it) by the strategy's value.
+		const FTreadM2StrategyBus* BetStrategy = nullptr;
+		for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+		{
+			for (const FTreadM2StrategyEffect& E : Bus.Effects)
+			{
+				if (E.Effect.Op == TEXT("CoachBet")) { BetStrategy = &Bus; break; }
+			}
+			if (BetStrategy) break;
+		}
+		DuckOwner.InitialStrategyId = BetStrategy ? BetStrategy->StrategyId : TEXT("");
+		MatchState.RoundIndex = 2;
+		const bool bBetR2 = CoachBetActiveThisRound(DuckOwner);
+		MatchState.RoundIndex = 3;
+		const bool bBetR3Off = !CoachBetActiveThisRound(DuckOwner);
+		MatchState.RoundIndex = 4;
+		const bool bBetR4 = CoachBetActiveThisRound(DuckOwner);
+		FTreadM2BattleSide BetSide;
+		BetSide.Health.Add(100);
+		BetSide.MaxHealth.Add(100);
+		const FTreadM2Effect* BetEffect = FindStrategyOp(DuckOwner, TEXT("CoachBet"));
+		if (BetEffect) ApplyCoachBetHandicap(BetSide, *BetEffect);
+		const bool bHandicap = BetSide.Health.Num() > 0 && BetSide.Health[0] == 85 && BetSide.MaxHealth[0] == 85;
+		Check(TEXT("coachBetActiveEvenRoundsAndHandicap"), bBetR2 && bBetR3Off && bBetR4 && bHandicap);
+
+		DuckOwner.InitialStrategyId = SavedStrategy0;
+		MatchState.RoundIndex = SavedRound193;
+
+		// G3d. document/193 (A4): Touch elite-count health boost (≥2 elites → +10%, +2%/elite, cap +20%).
+		{
+			const FTreadM2StrategyBus* TouchStrat = nullptr;
+			for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+			{
+				for (const FTreadM2StrategyEffect& E : Bus.Effects)
+				{
+					if (E.Effect.Op == TEXT("EliteHealthBoost")) { TouchStrat = &Bus; break; }
+				}
+				if (TouchStrat) break;
+			}
+			FTreadM1PlayerState TouchOwner;
+			TouchOwner.InitialStrategyId = TouchStrat ? TouchStrat->StrategyId : TEXT("");
+			for (int32 i = 0; i < 3; ++i)
+			{
+				FTreadM1UnitInstance U;
+				U.UnitStar = 2;
+				U.CharacterId = TEXT("mock");
+				TouchOwner.BoardUnits.Add(U);
+			}
+			FTreadM2BattleSide Side;
+			Side.Player = &TouchOwner;
+			for (int32 i = 0; i < 3; ++i) { Side.Health.Add(100); Side.MaxHealth.Add(100); }
+			ApplyEliteHealthBoost(Side, TouchOwner);
+			Check(TEXT("eliteHealthBoostApplies"), TouchStrat && Side.Health[0] >= 110 && Side.Health[2] >= 110);
+		}
+
+		// G3e. document/193 (B5): 桑葚 opening shield on the front row (smallest BoardCell.Y).
+		{
+			const FTreadM2StrategyBus* MbStrat = nullptr;
+			for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+			{
+				for (const FTreadM2StrategyEffect& E : Bus.Effects)
+				{
+					if (E.Effect.Op == TEXT("FrontlineShield")) { MbStrat = &Bus; break; }
+				}
+				if (MbStrat) break;
+			}
+			FTreadM1PlayerState MbOwner;
+			MbOwner.InitialStrategyId = MbStrat ? MbStrat->StrategyId : TEXT("");
+			FTreadM1UnitInstance A; A.BoardCell = FIntPoint(0, 4); A.UnitStar = 1; A.CharacterId = TEXT("mock");
+			FTreadM1UnitInstance B; B.BoardCell = FIntPoint(0, 5); B.UnitStar = 1; B.CharacterId = TEXT("mock2");
+			MbOwner.BoardUnits.Add(A); MbOwner.BoardUnits.Add(B);
+			FTreadM2BattleSide Side;
+			Side.Player = &MbOwner;
+			Side.Health.Add(100); Side.Health.Add(100);
+			Side.Shield.Add(0); Side.Shield.Add(0);
+			ApplyFrontlineShield(Side, MbOwner);
+			Check(TEXT("frontlineShieldApplies"), MbStrat && Side.Shield[0] == 1 && Side.Shield[1] == 0);
+		}
+
+		// G3f/g. document/193 (B2/B3): 大帝 revive-boost and 陈 ignore-damage-reduction ops are loaded & applied.
+		{
+			const FTreadM2StrategyBus* EmpStrat = nullptr;
+			const FTreadM2StrategyBus* ChenStrat = nullptr;
+			for (const FTreadM2StrategyBus& Bus : PactData->Strategies)
+			{
+				for (const FTreadM2StrategyEffect& E : Bus.Effects)
+				{
+					if (E.Effect.Op == TEXT("ReviveHealthBoost")) EmpStrat = &Bus;
+					if (E.Effect.Op == TEXT("IgnoreDamageReduction")) ChenStrat = &Bus;
+				}
+			}
+			Check(TEXT("reviveHealthBoostLoaded"), EmpStrat != nullptr);
+			Check(TEXT("ignoreDamageReductionLoaded"), ChenStrat != nullptr);
+		}
 
 		// G4. 远见: a refresh feeds a layer, and 150 layers discount every shop card by 1.
 		FTreadM1PlayerState& PlayerV = MatchState.Players[1];
@@ -1253,6 +1423,179 @@ bool ATreadM1MatchController::RunM2PactSelfTest(const FString& OutputPath)
 		GrantUnitToPlayer(PlayerF, PactData->CardOrder.Num() > 1 ? PactData->CardOrder[1] : JCharacter,
 			TEXT("m2-acquire"), ETreadM2Trigger::Passive, 0);
 		Check(TEXT("itemProcAcquireFunds"), PlayerF.Funds >= 2 && PlayerF.AcquireFundsCount == 1);
+	}
+
+
+	// ------------------------------------------------------------------ K. playtest feedback (document/251)
+	{
+		// K1. merge reward: a combine queues one 1-of-3 operator choice one tier above the 调度中心 level.
+		StartPreparation();
+		FTreadM1PlayerState& PM = MatchState.Players[0];
+		ClearFixture(PM);
+		PM.Funds = 200;
+		PM.Level = FMath::Clamp(PM.Level, 1, 5);
+		const FString TierOneCard = [&]() -> FString
+		{
+			for (const FString& Id : PactData->CardOrder) if (CardTier(Id) == TEXT("I")) return Id;
+			return PactData->CardOrder.Num() > 0 ? PactData->CardOrder[0] : FString();
+		}();
+		const int32 EarnedBefore = PM.UnitRewardsEarned;
+		bool bBought = true;
+		for (int32 Copy = 0; Copy < 3; ++Copy)
+		{
+			bBought &= StockShop(PM, Copy, TierOneCard, TEXT("I")) && PurchaseShopSlot(PM.PlayerId, Copy, FString::Printf(TEXT("m2-merge-buy-%d"), Copy)).bAccepted;
+		}
+		const int32 ExpectedTier = FMath::Clamp(PM.Level + 1, 1, 6);
+		static const TCHAR* TierNamesK[] = {TEXT("I"), TEXT("II"), TEXT("III"), TEXT("IV"), TEXT("V"), TEXT("VI")};
+		bool bOffer = bBought && PM.UnitRewardsEarned == EarnedBefore + 1 && PM.UnitRewardOffer.Num() == 3 && PM.UnitRewardTier == ExpectedTier;
+		TSet<FString> Distinct;
+		bool bTopTierSeen = false;
+		for (const FString& Id : PM.UnitRewardOffer)
+		{
+			Distinct.Add(Id);
+			const FString Tier = CardTier(Id);
+			bTopTierSeen |= Tier == TierNamesK[ExpectedTier - 1];
+			// Never above the reward tier (lower tiers only fill in when the top tier pool runs short).
+			int32 TierIndex = 0;
+			for (int32 T = 0; T < 6; ++T) if (Tier == TierNamesK[T]) TierIndex = T + 1;
+			bOffer &= TierIndex >= 1 && TierIndex <= ExpectedTier;
+		}
+		Check(TEXT("mergeRewardOffered"), bOffer && Distinct.Num() == 3 && bTopTierSeen);
+		Extra->SetStringField(TEXT("mergeRewardOffer"), FString::Join(PM.UnitRewardOffer, TEXT(",")));
+		Extra->SetNumberField(TEXT("mergeRewardTier"), PM.UnitRewardTier);
+
+		const int32 BenchBefore = PM.BenchUnits.Num();
+		const FString Picked = PM.UnitRewardOffer.Num() > 0 ? PM.UnitRewardOffer[1 % PM.UnitRewardOffer.Num()] : FString();
+		const int32 FundsBefore = PM.Funds;
+		const FTreadM1CommandResult ClaimK = ChooseUnitReward(PM.PlayerId, 1, TEXT("m2-merge-claim"));
+		const bool bClaimed = ClaimK.bAccepted && PM.UnitRewardOffer.Num() == 0 && PM.UnitRewardsClaimed == 1 && PM.Funds == FundsBefore &&
+			PM.BenchUnits.Num() == BenchBefore + 1 && PM.BenchUnits.ContainsByPredicate([&](const FTreadM1UnitInstance& U) { return U.CharacterId == Picked; }) &&
+			ValidatePoolLedger();
+		const FTreadM1CommandResult AgainK = ChooseUnitReward(PM.PlayerId, 0, TEXT("m2-merge-claim-2"));
+		Check(TEXT("mergeRewardClaim"), bClaimed && !AgainK.bAccepted && AgainK.ReasonCode == ETreadM1RejectReason::UnitRewardUnavailable);
+
+		// A full bench rejects the claim and keeps the offer for later.
+		QueueUnitReward(PM);
+		const TArray<FString> KeptOffer = PM.UnitRewardOffer;
+		while (PM.BenchUnits.Num() < MatchState.Rules.MaxBenchSlots) Inject(PM, TierOneCard, FIntPoint(-1, -1), 1, true);
+		const FTreadM1CommandResult FullK = ChooseUnitReward(PM.PlayerId, 0, TEXT("m2-merge-full"));
+		Check(TEXT("mergeRewardBenchFull"), !FullK.bAccepted && FullK.ReasonCode == ETreadM1RejectReason::BenchFull &&
+			KeptOffer.Num() == 3 && PM.UnitRewardOffer == KeptOffer);
+
+		// The AI claims its merge reward during its preparation turn.
+		FTreadM1PlayerState& AiM = MatchState.Players[1];
+		ClearFixture(AiM);
+		QueueUnitReward(AiM);
+		const bool bAiHadOffer = AiM.UnitRewardOffer.Num() == 3;
+		const bool bAiPlayBeforeK = bAIOpponentsPlay;
+		bAIOpponentsPlay = true;
+		RunAIPreparation();
+		bAIOpponentsPlay = bAiPlayBeforeK;
+		Check(TEXT("aiClaimsMergeReward"), bAiHadOffer && AiM.UnitRewardOffer.Num() == 0 && AiM.UnitRewardsClaimed >= 1);
+
+		// K2. front row first: with no taunt the attacker hits the row nearest the centre, even when it is listed last.
+		const FString RowCard = PactData->CardOrder.Num() > 0 ? PactData->CardOrder[0] : TEXT("char_001");
+		FTreadM1PlayerState& PR = MatchState.Players[2];
+		ClearFixture(PR);
+		Inject(PR, RowCard, FIntPoint(0, 6));
+		Inject(PR, RowCard, FIntPoint(1, 7));
+		Inject(PR, RowCard, FIntPoint(2, 5));
+		FTreadM2BattleSide RowSide;
+		BuildBattleSide(RowSide, PR);
+		const int32 FirstPick = SelectBattleTarget(RowSide, 0);
+		RowSide.Health[2] = 0;
+		const int32 SecondPick = SelectBattleTarget(RowSide, 0);
+		Check(TEXT("frontRowTargeting"), FirstPick == 2 && SecondPick == 0 && IsFrontRowCell(FIntPoint(3, 4), false) && IsFrontRowCell(FIntPoint(3, 3), true));
+
+		// K3. the health shown is current / max of the unit (not current / 12).
+		ResetBattleMeters();
+		RowSide.Health[0] = FMath::Max(1, RowSide.MaxHealth[0] / 2);
+		NoteBattleHealth(RowSide, 0);
+		const FString RowUnit = PR.BoardUnits[0].UnitInstanceId;
+		const int32 MaxK = GetUnitMaxHealth(PR.PlayerId, RowUnit);
+		const float FractionK = GetUnitHealthFraction(PR.PlayerId, RowUnit);
+		Check(TEXT("healthFractionUsesMax"), MaxK == RowSide.MaxHealth[0] && GetUnitBattleHealth(RowUnit) == RowSide.Health[0] &&
+			FMath::IsNearlyEqual(FractionK, static_cast<float>(RowSide.Health[0]) / RowSide.MaxHealth[0], 0.01f));
+		Extra->SetNumberField(TEXT("healthSampleMax"), MaxK);
+		ResetBattleMeters();
+
+		// K4. pact descriptions are loaded for the pact detail panel.
+		int32 Described = 0;
+		for (const FTreadM2PactDef& Def : PactData->Pacts) Described += !Def.Description.IsEmpty() && Def.TierTexts.Num() == Def.Thresholds.Num() ? 1 : 0;
+		Check(TEXT("pactDescriptionsLoaded"), Described == PactData->Pacts.Num() && Described > 0);
+
+		// K5. hidden stage: three bosses with 3-star lineups, unlock layers 799.
+		bool bBosses = GetHiddenRoundCount() == 3 && GetHiddenUnlockLayers() == 799;
+		for (int32 Round = 1; Round <= 3; ++Round)
+		{
+			const FTreadM4ScriptedOpponent* Boss = PactData->FindHiddenBoss(Round);
+			bBosses &= Boss && Boss->Kind == TEXT("Hidden") && Boss->UnitCharacters.Num() >= 8 && Boss->HealthMul > 1.0f && Boss->AttackMul > 1.0f;
+		}
+		Check(TEXT("hiddenBossesLoaded"), bBosses);
+	}
+
+	// K6. hidden stage locked below 799 layers: the match ends after round 12 as before.
+	{
+		StartPreparation();
+		MatchState.RoundIndex = 12;
+		SetRoundTypeForCurrentRound();
+		for (FTreadM1PlayerState& Player : MatchState.Players) Player.Health = Player.bIsHuman ? 1000 : 10;
+		const bool bDeployed = DeployAndStartBattle(TEXT("m2-hidden-lock-deploy")).bAccepted && ResolveBattle(TEXT("m2-hidden-lock-resolve")).bAccepted;
+		const int32 LockedLayers = GetTotalPactLayers(TEXT("P0"));
+		const bool bAdvanced = AdvanceToNextRound(TEXT("m2-hidden-lock-next")).bAccepted;
+		Check(TEXT("hiddenStageLocked"), bDeployed && bAdvanced && LockedLayers < 799 && MatchState.Phase == ETreadM1Phase::GameOver &&
+			!MatchState.bHiddenStageUnlocked && MatchState.TotalRounds == 12);
+		Extra->SetNumberField(TEXT("hiddenLockedLayers"), LockedLayers);
+	}
+
+	// K7. 799 layers as rank 1 after round 12: rounds 13-15 are hidden rounds against the scripted bosses.
+	{
+		StartPreparation();
+		FTreadM1PlayerState& PH = MatchState.Players[0];
+		ClearFixture(PH);
+		// Activate one pact so the seeded layers count (only active pacts add to the total).
+		FString ActivePact;
+		for (const FTreadM2PactDef& Def : PactData->Pacts)
+		{
+			if (Def.Kind != TEXT("Core") || Def.bCountsBench || Def.MaxCount > 0) continue;
+			if (ActivateWithMembers(PH, Def.PactId, FString(), 0, 5)) { ActivePact = Def.PactId; break; }
+			ClearFixture(PH);
+		}
+		MatchState.RoundIndex = 12;
+		SetRoundTypeForCurrentRound();
+		for (FTreadM1PlayerState& Player : MatchState.Players) Player.Health = Player.bIsHuman ? 1000 : 10;
+		bool bOk = !ActivePact.IsEmpty() && DeployAndStartBattle(TEXT("m2-hidden-deploy-12")).bAccepted && ResolveBattle(TEXT("m2-hidden-resolve-12")).bAccepted;
+		RecomputePacts(PH);
+		SeedPactLayersForTest(PH.PlayerId, 799);
+		const int32 Seeded = GetTotalPactLayers(PH.PlayerId);
+		PH.Health = 1000;
+		bOk &= AdvanceToNextRound(TEXT("m2-hidden-next-12")).bAccepted;
+		const bool bUnlocked = bOk && Seeded >= 799 && MatchState.bHiddenStageUnlocked && MatchState.Phase == ETreadM1Phase::Preparation &&
+			MatchState.RoundIndex == 13 && MatchState.TotalRounds == 15 && MatchState.RoundType == ETreadM1RoundType::Hidden &&
+			MatchState.HiddenUnlockLayers >= 799;
+		bool bHiddenRounds = bUnlocked;
+		bool bOnlyHuman = true;
+		TArray<FString> BossNames;
+		for (int32 Round = 13; Round <= 15 && bHiddenRounds; ++Round)
+		{
+			if (Round > 13) bHiddenRounds &= AdvanceToNextRound(FString::Printf(TEXT("m2-hidden-next-%d"), Round - 1)).bAccepted;
+			PH.Health = 1000;
+			bHiddenRounds &= MatchState.RoundType == ETreadM1RoundType::Hidden;
+			bHiddenRounds &= DeployAndStartBattle(FString::Printf(TEXT("m2-hidden-deploy-%d"), Round)).bAccepted;
+			bHiddenRounds &= !MatchState.ScriptedOpponentName.IsEmpty();
+			BossNames.Add(MatchState.ScriptedOpponentName);
+			bOnlyHuman &= MatchState.LastBattleResult.Pairings.Num() == 1 && MatchState.LastBattleResult.Pairings[0].PlayerId == PH.PlayerId;
+			bHiddenRounds &= ResolveBattle(FString::Printf(TEXT("m2-hidden-resolve-%d"), Round)).bAccepted;
+		}
+		bHiddenRounds &= AdvanceToNextRound(TEXT("m2-hidden-next-15")).bAccepted && MatchState.Phase == ETreadM1Phase::GameOver &&
+			!MatchState.HiddenStageResult.IsEmpty();
+		Check(TEXT("hiddenStageUnlocks"), bUnlocked);
+		Check(TEXT("hiddenStageThreeRounds"), bHiddenRounds && bOnlyHuman && BossNames.Num() == 3 && BossNames[0] != BossNames[2]);
+		Extra->SetNumberField(TEXT("hiddenSeededLayers"), Seeded);
+		Extra->SetStringField(TEXT("hiddenPact"), ActivePact);
+		Extra->SetStringField(TEXT("hiddenBosses"), FString::Join(BossNames, TEXT(" | ")));
+		Extra->SetStringField(TEXT("hiddenStageResult"), MatchState.HiddenStageResult);
+		Extra->SetNumberField(TEXT("hiddenRoundsWon"), MatchState.HiddenRoundsWon);
 	}
 
 	Extra->SetStringField(TEXT("pactDataVersion"), MatchState.PactDataVersion);

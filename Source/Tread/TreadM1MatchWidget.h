@@ -13,6 +13,7 @@ class UCanvasPanel;
 class UTexture2D;
 class UTreadAudioDirector;
 struct FSlateBrush;
+struct FTreadM3UnitAnchor;
 
 /** Options of UTreadM1MatchWidget::DrawText (doc 157 section 5). */
 enum class EHudText : uint8
@@ -55,6 +56,16 @@ public:
 	/** Evidence hook: collapse or expand one HUD panel ("battle" / "feed" / "pact" / "squad"). */
 	UFUNCTION(BlueprintCallable, Category = "HUD|Test")
 	void SetPanelCollapsedForTest(const FString& Panel, bool bCollapsed);
+
+	/** document/251 evidence hooks: open the board-unit detail ("" closes), the pact detail ("__guide__" = beginner guide). */
+	UFUNCTION(BlueprintCallable, Category = "HUD|Test")
+	void SetUnitDetailForTest(const FString& UnitInstanceId);
+	UFUNCTION(BlueprintCallable, Category = "HUD|Test")
+	void SetPactDetailForTest(const FString& PactId);
+	UFUNCTION(BlueprintPure, Category = "HUD|Test")
+	FString GetUnitDetailId() const { return DetailUnitId; }
+	UFUNCTION(BlueprintPure, Category = "HUD|Test")
+	FString GetPactDetailId() const { return DetailPactId; }
 
 	/** Character whose PNG portrait detail is open, "" when closed. */
 	UFUNCTION(BlueprintPure, Category = "M4|Test")
@@ -130,6 +141,65 @@ private:
 	void ClosePortraitDetail();
 	void DrawPortraitDetail(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId) const;
 
+	// ---- document/251: playtest feedback (unit detail, pact detail + guide, merge reward, row bands, HP numbers) ----
+	/** Invisible hit boxes over the pact rows of the pact panel (preparation: 9 rows, battle: 6). */
+	UPROPERTY() TArray<UButton*> PactRowButtons;
+	UPROPERTY() UButton* PactGuideButton = nullptr;
+	UPROPERTY() UButton* PactDetailCloseButton = nullptr;
+	UPROPERTY() UButton* UnitDetailCloseButton = nullptr;
+	/** Merge reward: three operator cards, "later" and the chip that reopens a deferred offer. */
+	UPROPERTY() TArray<UButton*> UnitRewardButtons;
+	UPROPERTY() UButton* UnitRewardLaterButton = nullptr;
+	UPROPERTY() UButton* UnitRewardChipButton = nullptr;
+	/** Covers the open unit / pact detail panel so clicks on it never reach the board underneath. */
+	UPROPERTY() UButton* HudDetailBlocker = nullptr;
+	/** WrapText results by text / size / width / layout scale: the detail panels and reward cards wrap long texts every frame. */
+	mutable TMap<FString, TArray<FString>> WrapCache;
+	mutable float WrapCacheScale = 0.0f;
+	TArray<FString> WrapCached(const FString& Value, float FontSize, TreadUI::EFontRole Role, float MaxWidth, int32 MaxLines,
+		EHudText Flags = EHudText::None) const;
+	/** Pact whose detail is open ("" closed, "__guide__" = the beginner guide). */
+	FString DetailPactId;
+	/** Board unit whose detail is open (any side) and the player that owns it. */
+	FString DetailUnitId;
+	FString DetailUnitOwnerId;
+	bool bUnitRewardDeferred = false;
+	int32 SeenUnitRewardsEarned = 0;
+	/** -TreadHudOpen=unit|pact|guide (capture evidence): applied once the preparation board exists. */
+	FString PendingHudOpen;
+	static constexpr int32 PactRowSlots = 9;
+	static constexpr float ItemRewardCardW = 248.0f;
+	static constexpr float UnitRewardStripW = 32.0f + 3 * 212.0f + 104.0f;
+	/** Pact ids in the order DrawPacts lists them. */
+	TArray<FString> PactRowIds(const FTreadM1PlayerState& P, bool bCompact) const;
+	bool IsPactPanelCompact() const;
+	/** Board unit under an absolute pointer position (3D: nearest body on screen; 2D: the grid cell). */
+	bool PickBoardUnitAt(const FVector2D& AbsolutePointer, FString& OutUnitId, FString& OutOwnerId) const;
+	/** Unit on the human's, the opponent's or the scripted side's board; OutOwnerId gets the owning player id. */
+	const FTreadM1UnitInstance* FindAnyBoardUnit(const FString& UnitInstanceId, FString* OutOwnerId = nullptr) const;
+	/** Health to show for a unit: the replayed value while the 3D battle runs, otherwise the resolver's. */
+	void GetShownUnitHealth(const FString& OwnerId, const FString& UnitInstanceId, int32& OutHealth, int32& OutMax,
+		const FTreadM3UnitAnchor* Anchor = nullptr) const;
+	/** Front row of a side: the occupied row nearest the centre line (player 4..7, enemy 3..0). */
+	int32 FrontRowOf(const TArray<FTreadM1UnitInstance>& Units, bool bEnemySide) const;
+	const TArray<FTreadM1UnitInstance>* OpponentBoardUnits() const;
+	float ItemRewardStripBottom() const;
+	/** Height of the item reward cards: tall enough for the longest offered effect text (document/251: no more cut-off text). */
+	float ItemRewardCardHeight() const;
+	float UnitRewardStripTop() const;
+	/** Pointer position (absolute screen) in design px. */
+	FVector2D AbsoluteToDesign(const FVector2D& AbsolutePointer) const;
+	/** Rect of the open unit / pact detail panel in design px (zero size when none is open). */
+	void DetailPanelRect(FVector2D& OutPos, FVector2D& OutSize) const;
+	void OpenUnitDetail(const FString& UnitInstanceId, const FString& OwnerId);
+	void OpenPactDetail(const FString& PactId);
+	bool IsUnitRewardStripOpen() const;
+	void DrawUnitDetail(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId) const;
+	void DrawPactDetail(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId) const;
+	void DrawUnitRewardOffer(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId) const;
+	void DrawRowBands(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId, ATreadM3BoardPresenter* Presenter) const;
+	void DrawHiddenStageBanner(const FGeometry& Geometry, FSlateWindowElementList& OutDrawElements, int32 LayerId) const;
+
 	/** M4 BGM / SFX / voice lines; presentation only, created once the match controller is found. */
 	UPROPERTY() TObjectPtr<UTreadAudioDirector> Audio;
 	/** M4 avatar ("A|id") and portrait ("P|id") textures, loaded on first draw. */
@@ -187,10 +257,16 @@ private:
 	void HandleBenchCard(int32 BenchIndex);
 	void HandleConfirm();
 	void HandleDeploy();
+	UFUNCTION()
+	void HandleDeployClick();
+	void BindDirectClick(class UButton* Button, TFunction<void()> Action);
 	void HandleCloseScout();
 	void HandleContinue();
 	UFUNCTION()
 	void HandleAnyClick();
+	/** document/191: touch has no hover; resolve button hits from the finger position instead. */
+	bool IsButtonUnder(class UButton* Button, const FVector2D& Pointer) const;
+	FVector2D GetPointingScreenPosition() const;
 	UFUNCTION()
 	void HandleAnyPressed();
 	UFUNCTION() void HandleAnyReleased();

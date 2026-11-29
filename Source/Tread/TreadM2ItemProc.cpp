@@ -325,26 +325,64 @@ void ATreadM1MatchController::TickBattleSideProcs(FTreadM2BattleSide& Side, int3
 	}
 }
 
+namespace
+{
+	// document/251: distance of a cell from the centre line. Rows 4-7 are the player half (row 4 in front), rows 0-3
+	// the AI half (row 3 in front); either way depth 0 is the front row. Cells off the board sort behind everything.
+	int32 BoardRowDepth(const FIntPoint& Cell)
+	{
+		if (Cell.Y < 0 || Cell.Y > 7) return 99;
+		return Cell.Y >= 4 ? Cell.Y - 4 : 3 - Cell.Y;
+	}
+}
+
+bool ATreadM1MatchController::IsFrontRowCell(const FIntPoint& Cell, bool bEnemySide)
+{
+	return bEnemySide ? Cell.Y == 3 : Cell.Y == 4;
+}
+
 int32 ATreadM1MatchController::SelectBattleTarget(const FTreadM2BattleSide& Defender, int32 Exchange) const
 {
 	const auto bIsHidden = [&Defender, Exchange](int32 Index)
 	{
 		return Defender.StealthUntil.IsValidIndex(Index) && Defender.StealthUntil[Index] > Exchange;
 	};
+	const auto Depth = [&Defender](int32 Index)
+	{
+		return Defender.Player && Defender.Player->BoardUnits.IsValidIndex(Index)
+			? BoardRowDepth(Defender.Player->BoardUnits[Index].BoardCell) : 99;
+	};
 	for (int32 Index = 0; Index < Defender.Health.Num(); ++Index)
 	{
 		if (Defender.Health[Index] > 0 && Defender.Procs[Index].bTaunt && !bIsHidden(Index)) return Index;
 	}
+	// document/251: the front row shields the back row. Attackers hit the living, visible unit in the occupied row
+	// nearest the centre; the back row is only reached once that row has fallen (first in board order within a row).
+	int32 Best = INDEX_NONE;
 	for (int32 Index = 0; Index < Defender.Health.Num(); ++Index)
 	{
-		if (Defender.Health[Index] > 0 && !bIsHidden(Index)) return Index;
+		if (Defender.Health[Index] <= 0 || bIsHidden(Index)) continue;
+		if (Best == INDEX_NONE || Depth(Index) < Depth(Best)) Best = Index;
 	}
-	// 4_04: if every survivor is hidden the attacker falls back to the first one instead of idling.
+	if (Best != INDEX_NONE) return Best;
+	// 4_04: if every survivor is hidden the attacker falls back to the nearest one instead of idling.
 	for (int32 Index = 0; Index < Defender.Health.Num(); ++Index)
 	{
-		if (Defender.Health[Index] > 0) return Index;
+		if (Defender.Health[Index] <= 0) continue;
+		if (Best == INDEX_NONE || Depth(Index) < Depth(Best)) Best = Index;
 	}
-	return INDEX_NONE;
+	return Best;
+}
+
+void ATreadM1MatchController::NoteBattleHealth(const FTreadM2BattleSide& Side, int32 Index)
+{
+	if (!Side.Player || !Side.Player->BoardUnits.IsValidIndex(Index) || !Side.Health.IsValidIndex(Index)) return;
+	const FString& UnitId = Side.Player->BoardUnits[Index].UnitInstanceId;
+	const int32 Max = FMath::Max3(1, Side.MaxHealth.IsValidIndex(Index) ? Side.MaxHealth[Index] : 1, BattleUnitHealthMax.FindRef(UnitId));
+	const int32 Now = FMath::Max(0, Side.Health[Index]);
+	BattleUnitHealthMax.Add(UnitId, FMath::Max(Max, Now));
+	BattleUnitHealthAbs.Add(UnitId, Now);
+	BattleUnitHealth.Add(UnitId, FMath::Clamp(static_cast<float>(Now) / static_cast<float>(FMath::Max(Max, Now)), 0.0f, 1.0f));
 }
 
 void ATreadM1MatchController::ApplyBattleDamage(FTreadM2BattleSide& Defender, int32 Index, int32 Damage,
@@ -372,7 +410,7 @@ void ATreadM1MatchController::ApplyBattleDamage(FTreadM2BattleSide& Defender, in
 		return;
 	}
 	Defender.Health[Index] -= Damage;
-	BattleUnitHealth.Add(Unit.UnitInstanceId, FMath::Clamp(Defender.Health[Index] / 12.0f, 0.0f, 1.0f));
+	NoteBattleHealth(Defender, Index);
 	RecordBattleEvent(ETreadM1BattleEventType::UnitDamaged, FromPlayerId, Defender.Player->PlayerId, Damage,
 		FromUnitId, Unit.UnitInstanceId, FMath::Max(0, Defender.Health[Index]));
 	// 4_04: the first damage taken turns the holder hidden for its window.
@@ -524,7 +562,13 @@ void ATreadM1MatchController::RunBattleExchange(FTreadM2BattleSide& Attacker, FT
 		const int32 Base = FMath::RoundToInt(SourceUnit.Cost * SourceUnit.UnitStar * Attacker.Combat[SourceIndex].AttackMul *
 			StackMul * SkillMul * RampMul * AmmoAttackMultiplier(*Attacker.Player, SourceUnit));
 		// 3_03: magic-resist penetration eats part of the target's damage reduction.
-		const float TakenMul = 1.0f - (1.0f - Defender.Combat[TargetIndex].DamageTaken) * (1.0f - FMath::Clamp(SourceProcs.Penetrate, 0.0f, 0.9f));
+		// document/193 (B3): 陈 ignores half of the target's damage reduction (moves DamageTaken halfway to 1.0).
+		float TargetDamageTaken = Defender.Combat[TargetIndex].DamageTaken;
+		if (FindStrategyOp(*Attacker.Player, TEXT("IgnoreDamageReduction")))
+		{
+			TargetDamageTaken = (1.0f + TargetDamageTaken) * 0.5f;
+		}
+		const float TakenMul = 1.0f - (1.0f - TargetDamageTaken) * (1.0f - FMath::Clamp(SourceProcs.Penetrate, 0.0f, 0.9f));
 		int32 Damage = FMath::Max(1, FMath::RoundToInt(Base * Attacker.DamageScale[SourceIndex] *
 			TakenMul * TargetProcs.DamageTakenScale));
 		// 6_02 (拉特兰) / set bonuses: an extra damage instance rolled into the same hit.
@@ -541,8 +585,7 @@ void ATreadM1MatchController::RunBattleExchange(FTreadM2BattleSide& Attacker, FT
 			Damage = 0;
 		}
 		Defender.Health[TargetIndex] -= Damage;
-		BattleUnitHealth.Add(TargetUnit.UnitInstanceId,
-			FMath::Clamp(Defender.Health[TargetIndex] / 12.0f, 0.0f, 1.0f));
+		NoteBattleHealth(Defender, TargetIndex);
 		RecordBattleEvent(ETreadM1BattleEventType::UnitDamaged, Attacker.Player->PlayerId,
 			Defender.Player->PlayerId, Damage, SourceUnit.UnitInstanceId, TargetUnit.UnitInstanceId,
 			FMath::Max(0, Defender.Health[TargetIndex]));

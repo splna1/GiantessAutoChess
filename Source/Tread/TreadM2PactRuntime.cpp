@@ -10,6 +10,8 @@
 
 namespace
 {
+	/** document/251: 0 = the row touching the centre line (player row 4 / AI row 3), 3 = the back row. */
+	int32 RowDepthFromCentre(int32 Y) { return Y < 0 || Y > 7 ? 99 : (Y >= 4 ? Y - 4 : 3 - Y); }
 	static const TCHAR* TierNames[] = {TEXT("I"), TEXT("II"), TEXT("III"), TEXT("IV"), TEXT("V"), TEXT("VI")};
 	static const int32 MaxTraitDepth = 3;
 
@@ -234,6 +236,8 @@ void ATreadM1MatchController::RecomputePacts(FTreadM1PlayerState& Player)
 	{
 		if (PactData->Pacts[Index].bHarmony && Player.Pacts[Index].ActiveTier > 0) HarmonyMembers += Player.Pacts[Index].Count;
 	}
+	// document/193 (A5): Pith's tier-I recruit counts as an extra 调和 member (+1 harmony count).
+	if (FindStrategyOp(Player, TEXT("GrantHarmonyUnit"))) HarmonyMembers += 1;
 	for (int32 Index = 0; Index < PactData->Pacts.Num(); ++Index)
 	{
 		FTreadM2PactProgress& Progress = Player.Pacts[Index];
@@ -836,6 +840,27 @@ void ATreadM1MatchController::DispatchStrategyEffects(FTreadM1PlayerState& Playe
 		{
 			GrantItemToPlayer(Player, Effect.Item, FMath::Max(1, Value), SourceId, Trigger);
 		}
+		else if (Effect.Op == TEXT("GrantHarmonyUnit"))
+		{
+			// document/193 (A5): a random tier-I recruit; the harmony +1 is applied in RecomputePacts.
+			TArray<FString> TierOne;
+			for (const TPair<FString, FTreadM2Card>& Pair : PactData->Cards)
+			{
+				if (Pair.Value.OperatorTier == TEXT("I")) TierOne.Add(Pair.Key);
+			}
+			if (TierOne.Num() == 0)
+			{
+				RecordTraitLog(Player, Trigger, EventName, nullptr, SourceId, Effect.Op, FString(), 0, 0, false,
+					TEXT("skipped:no-tier-one"), Item.Raw);
+			}
+			else
+			{
+				const FString Pick = TierOne[RandomStream.RandRange(0, TierOne.Num() - 1)];
+				SyncRandomState();
+				GrantUnitToPlayer(Player, Pick, SourceId, Trigger, 0);
+				RecordTraitLog(Player, Trigger, EventName, nullptr, SourceId, Effect.Op, FString(), 1, 0, false, TEXT("applied"), Item.Raw);
+			}
+		}
 		else if (Effect.Op == TEXT("GainFunds"))
 		{
 			Player.Funds += Value;
@@ -1190,6 +1215,11 @@ bool ATreadM1MatchController::TryAutoCombine(FTreadM1PlayerState& Player, const 
 		RecordTraitLog(Player, ETreadM2Trigger::Combine, TEXT("Combine"), &Combined, TEXT("combine"), TEXT("Combine"), FString(), Needed, 0,
 			IsElite(Combined), TEXT("applied"), FString::Printf(TEXT("star %d -> %d, poolCopiesHeld=%d"), Star, Star + 1, Copies));
 		DispatchTraitEvent(Player, ETreadM2Trigger::Combine, TEXT("Combine"), &Combined, Depth);
+		// document/251: a three-copy combine earns the Stronghold-Protocol merge reward (operator 1-of-3, 调度中心+1 tier).
+		if (HasN1Economy() && MatchState.Players.ContainsByPredicate([&Player](const FTreadM1PlayerState& P) { return &P == &Player; }))
+		{
+			QueueUnitReward(Player);
+		}
 		if (Depth < MaxTraitDepth)
 		{
 			HandleUnitAcquired(Player, Combined.UnitInstanceId, TEXT("CombineResult"), Depth + 1);
@@ -1277,6 +1307,8 @@ void ATreadM1MatchController::ResetBattleMeters()
 	BattleAmmo.Reset();
 	BattleAmmoSpent.Reset();
 	BattleUnitHealth.Reset();
+	BattleUnitHealthAbs.Reset();
+	BattleUnitHealthMax.Reset();
 	BattleUnitSpMax.Reset();
 	// document/175: proc runtime is per battle too.
 	BattleAttackSpeedStacks.Reset();
@@ -1454,7 +1486,9 @@ bool ATreadM1MatchController::TryPactRevive(FTreadM1PlayerState& Player, const F
 		{
 			++BattleAgirRevives;
 			BattleRevivedUnits.Add(Unit.UnitInstanceId);
-			Health = FMath::Max(2, FMath::RoundToInt(40.0f));
+			// document/193 (B2): 大帝 boosts revive health by 30%.
+			const float ReviveBoost = FindStrategyOp(Player, TEXT("ReviveHealthBoost")) ? 1.3f : 1.0f;
+			Health = FMath::Max(2, FMath::RoundToInt(40.0f * ReviveBoost));
 			return true;
 		}
 	}
@@ -1467,7 +1501,9 @@ bool ATreadM1MatchController::TryPactRevive(FTreadM1PlayerState& Player, const F
 		if (RandomStream.FRand() < FMath::Clamp(Chance, 0.0f, 1.0f))
 		{
 			BattleRevivedUnits.Add(Unit.UnitInstanceId);
-			Health = FMath::Max(2, FMath::RoundToInt(35.0f));
+			// document/193 (B2): 大帝 boosts revive health by 30%.
+			const float ReviveBoost = FindStrategyOp(Player, TEXT("ReviveHealthBoost")) ? 1.3f : 1.0f;
+			Health = FMath::Max(2, FMath::RoundToInt(35.0f * ReviveBoost));
 			return true;
 		}
 	}
@@ -1622,6 +1658,174 @@ void ATreadM1MatchController::StripSummons(FTreadM1PlayerState& Player)
 	});
 }
 
+const FTreadM2Effect* ATreadM1MatchController::FindStrategyOp(const FTreadM1PlayerState& Player, const TCHAR* Op) const
+{
+	if (!PactData.IsValid() || Player.InitialStrategyId.IsEmpty())
+	{
+		return nullptr;
+	}
+	const FTreadM2StrategyBus* Bus = PactData->FindStrategy(Player.InitialStrategyId);
+	if (!Bus)
+	{
+		return nullptr;
+	}
+	for (const FTreadM2StrategyEffect& Item : Bus->Effects)
+	{
+		if (Item.Effect.Op == Op)
+		{
+			return &Item.Effect;
+		}
+	}
+	return nullptr;
+}
+
+bool ATreadM1MatchController::CoachBetActiveThisRound(const FTreadM1PlayerState& Player) const
+{
+	const FTreadM2Effect* Effect = FindStrategyOp(Player, TEXT("CoachBet"));
+	if (!Effect)
+	{
+		return false;
+	}
+	// document/193 (decision 2): 杜宾 bets from fromRound every everyRounds (defaults 2/2 for the rewrite).
+	const int32 From = Effect->FromRound > 0 ? Effect->FromRound : 2;
+	const int32 Every = Effect->EveryRounds > 0 ? Effect->EveryRounds : 2;
+	return MatchState.RoundIndex >= From && ((MatchState.RoundIndex - From) % Every) == 0;
+}
+
+void ATreadM1MatchController::ApplyCoachBetHandicap(FTreadM2BattleSide& Side, const FTreadM2Effect& Effect)
+{
+	// document/193 (decision 2): the bet round is fought with (1 - handicap) of each unit's health; MaxHealth is
+	// synced so regen does not undo the handicap over the exchanges.
+	const float Handicap = FMath::Clamp(static_cast<float>(Effect.Handicap), 0.0f, 0.9f);
+	if (Handicap <= 0.0f)
+	{
+		return;
+	}
+	const float Scale = 1.0f - Handicap;
+	for (int32 Index = 0; Index < Side.Health.Num(); ++Index)
+	{
+		if (Side.Health[Index] > 0)
+		{
+			Side.Health[Index] = FMath::Max(1, FMath::RoundToInt(Side.Health[Index] * Scale));
+			if (Side.MaxHealth.IsValidIndex(Index))
+			{
+				Side.MaxHealth[Index] = Side.Health[Index];
+			}
+		}
+	}
+}
+
+int32 ATreadM1MatchController::ApplyDucklordBounty(FTreadM1PlayerState& BountyOwner, FTreadM1PlayerState& Opponent,
+	FTreadM2BattleSide& OpponentSide)
+{
+	// document/193 (decision 1, plan b): the 鸭爵 strategy plants a low-HP bounty unit on the opponent's board
+	// each battle from fromRound (default 5). A copy of the opponent's cheapest unit gives the presentation a
+	// mesh; StripSummons (document/171) clears SUMMON_-prefixed units when the next preparation starts.
+	const FTreadM2Effect* Effect = FindStrategyOp(BountyOwner, TEXT("DucklordBounty"));
+	if (!Effect || Opponent.BoardUnits.Num() == 0)
+	{
+		return INDEX_NONE;
+	}
+	const int32 FromRound = Effect->FromRound > 0 ? Effect->FromRound : 5;
+	if (MatchState.RoundIndex < FromRound)
+	{
+		return INDEX_NONE;
+	}
+	int32 TemplateIndex = 0;
+	for (int32 Index = 1; Index < Opponent.BoardUnits.Num(); ++Index)
+	{
+		if (Opponent.BoardUnits[Index].Cost < Opponent.BoardUnits[TemplateIndex].Cost)
+		{
+			TemplateIndex = Index;
+		}
+	}
+	FTreadM1UnitInstance Duck = Opponent.BoardUnits[TemplateIndex];
+	Duck.UnitInstanceId = FString::Printf(TEXT("SUMMON_duck_%d"), ++BattleSummonSerial);
+	Duck.Cost = 1;
+	Duck.UnitStar = 1;
+	Duck.EquipmentIds.Reset();
+	Duck.bIsTransformClone = true;
+	Duck.CloneInstanceId = Duck.UnitInstanceId;
+	Duck.PoolCopiesHeld = 0;
+	Opponent.BoardUnits.Add(Duck);
+	FTreadM2UnitCombat Combat;
+	Combat.AttackMul = 0.5f;   // swipes back, barely.
+	Combat.HealthMul = 1.0f;
+	Combat.DamageTaken = 1.0f;
+	Combat.SkillEvery = 99;    // never casts.
+	OpponentSide.Combat.Add(Combat);
+	OpponentSide.Health.Add(10);  // document/193: low-HP bounty, one exchange from anything.
+	return Opponent.BoardUnits.Num() - 1;
+}
+
+void ATreadM1MatchController::ApplyEliteHealthBoost(FTreadM2BattleSide& Side, const FTreadM1PlayerState& Player)
+{
+	// document/193 (A4): with ≥2 elite units on the field, the whole side gets +10% health (+2% per extra
+	// elite, cap +20%). Per-elite/cap/minElites mirror the op params in Strategies40.json (they are not loaded
+	// onto FTreadM2Effect; only the op name and BaseValue are).
+	if (!FindStrategyOp(Player, TEXT("EliteHealthBoost")))
+	{
+		return;
+	}
+	int32 Elites = 0;
+	for (const FTreadM1UnitInstance& Unit : Player.BoardUnits)
+	{
+		if (IsElite(Unit)) ++Elites;
+	}
+	constexpr int32 MinElites = 2;
+	constexpr float PerElite = 0.02f;
+	constexpr float Cap = 0.2f;
+	if (Elites < MinElites)
+	{
+		return;
+	}
+	float Boost = 0.1f + PerElite * (Elites - MinElites);
+	Boost = FMath::Min(Boost, Cap);
+	const float Scale = 1.0f + Boost;
+	for (int32 Index = 0; Index < Side.Health.Num(); ++Index)
+	{
+		if (Side.Health[Index] > 0)
+		{
+			Side.Health[Index] = FMath::Max(1, FMath::RoundToInt(Side.Health[Index] * Scale));
+			if (Side.MaxHealth.IsValidIndex(Index))
+			{
+				Side.MaxHealth[Index] = Side.Health[Index];
+			}
+		}
+	}
+}
+
+void ATreadM1MatchController::ApplyFrontlineShield(FTreadM2BattleSide& Side, const FTreadM1PlayerState& Player)
+{
+	// document/193 (B5, simplified): the front row (the live row nearest the centre line, document/251) gets 1 shield
+	// at battle start. The text was updated to match this one-shot behaviour.
+	if (!FindStrategyOp(Player, TEXT("FrontlineShield")) || !Side.Player)
+	{
+		return;
+	}
+	int32 FrontY = MAX_int32;
+	const int32 Count = FMath::Min(Side.Player->BoardUnits.Num(), Side.Health.Num());
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		if (Side.Health[Index] > 0)
+		{
+			FrontY = FMath::Min(FrontY, RowDepthFromCentre(Side.Player->BoardUnits[Index].BoardCell.Y));
+		}
+	}
+	if (FrontY == MAX_int32)
+	{
+		return;
+	}
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		if (Side.Health[Index] > 0 && RowDepthFromCentre(Side.Player->BoardUnits[Index].BoardCell.Y) == FrontY &&
+			Side.Shield.IsValidIndex(Index))
+		{
+			Side.Shield[Index] = FMath::Max(Side.Shield[Index], 1);
+		}
+	}
+}
+
 void ATreadM1MatchController::HandleBattleExchange(float Seconds)
 {
 	if (!PactData.IsValid() || Seconds <= 0.0f)
@@ -1652,6 +1856,37 @@ void ATreadM1MatchController::HandleBattleExchange(float Seconds)
 float ATreadM1MatchController::GetUnitHealthFraction(const FString& PlayerId, const FString& UnitInstanceId) const
 {
 	return BattleUnitHealth.FindRef(UnitInstanceId);
+}
+
+int32 ATreadM1MatchController::GetUnitBattleHealth(const FString& UnitInstanceId) const
+{
+	const int32* Found = BattleUnitHealthAbs.Find(UnitInstanceId);
+	return Found ? *Found : -1;
+}
+
+int32 ATreadM1MatchController::GetUnitMaxHealth(const FString& PlayerId, const FString& UnitInstanceId) const
+{
+	// The resolver's maximum (battle-start buffs included) is only current from the battle until the next preparation;
+	// during preparation the line-up and equipment may have changed, so recompute it.
+	if (MatchState.Phase != ETreadM1Phase::Preparation)
+	{
+		if (const int32* Known = BattleUnitHealthMax.Find(UnitInstanceId)) return *Known;
+	}
+	const FTreadM1PlayerState* Player = FindPlayer(PlayerId);
+	if (!Player && PlayerId == ScriptedState.PlayerId) Player = &ScriptedState;
+	if (!Player) return 0;
+	for (const TArray<FTreadM1UnitInstance>* Units : {&Player->BoardUnits, &Player->BenchUnits})
+	{
+		for (const FTreadM1UnitInstance& Unit : *Units)
+		{
+			if (Unit.UnitInstanceId != UnitInstanceId) continue;
+			// Same formula as BuildBattleSide (before battle-start procs).
+			const FTreadM2UnitCombat Combat = ComputeUnitCombat(*Player, Unit);
+			const FTreadM2UnitProcs Procs = ComputeUnitProcs(*Player, Unit);
+			return FMath::Max(2, FMath::RoundToInt((3 + Unit.Cost * Unit.UnitStar) * Combat.HealthMul * (1.0f + Procs.HealthConditional)));
+		}
+	}
+	return 0;
 }
 
 float ATreadM1MatchController::GetUnitSpFraction(const FString& PlayerId, const FString& UnitInstanceId) const
@@ -2089,6 +2324,22 @@ void ATreadM1MatchController::BuildM2Showcase(const FString& Stage)
 	ConfirmPreMatchBP(TEXT("m2cap-confirm"));
 	FTreadM1PlayerState* P0 = FindPlayer(TEXT("P0"));
 	if (!P0) return;
+	if (Stage == TEXT("SKILLS"))
+	{
+		// document/214: skill VFX evidence. Six units of six professions on every board (all three AIs too: the pairing
+		// shuffle, not the fixture, picks P0's opponent), so the battle runs long enough for most units to cast.
+		const TArray<TArray<FString>> Boards = {
+			{TEXT("char_013"), TEXT("char_009"), TEXT("char_002"), TEXT("char_001"), TEXT("char_017"), TEXT("char_058")},
+			{TEXT("char_003"), TEXT("char_014"), TEXT("char_021"), TEXT("char_007"), TEXT("char_004"), TEXT("char_038")},
+			{TEXT("char_012"), TEXT("char_016"), TEXT("char_034"), TEXT("char_008"), TEXT("char_027"), TEXT("char_045")},
+			{TEXT("char_019"), TEXT("char_011"), TEXT("char_041"), TEXT("char_024"), TEXT("char_030"), TEXT("char_071")}};
+		for (int32 Index = 0; Index < Boards.Num(); ++Index) StockBoardForFixture(FString::Printf(TEXT("P%d"), Index), Boards[Index]);
+		for (FTreadM1PlayerState& Player : MatchState.Players) Player.Health = FMath::Max(Player.Health, 60);
+		DeployAndStartBattle(TEXT("m2cap-skills-deploy"));
+		MatchState.PhaseTimeRemainingSec = 300.0f;
+		OnStateChanged.Broadcast();
+		return;
+	}
 	// Showcase funds are a capture fixture; every roster change below uses the normal commands.
 	P0->Funds = 80;
 	while (P0->BoardUnits.Num() > 0) SellUnit(TEXT("P0"), P0->BoardUnits[0].UnitInstanceId, FString());
@@ -2162,6 +2413,21 @@ void ATreadM1MatchController::BuildM2Showcase(const FString& Stage)
 	if (Stage == TEXT("BATTLE2"))
 	{
 		DeployAndStartBattle(TEXT("m2cap-r2-deploy"));
+		MatchState.PhaseTimeRemainingSec = 300.0f;
+	}
+	if (Stage == TEXT("HIDDEN"))
+	{
+		// document/251 evidence: jump to round 12, give the human rank 1 and 799 active layers, and open the hidden stage.
+		P0->UnitRewardOffer.Reset();
+		P0->UnitRewardsQueued = 0;
+		MatchState.RoundIndex = 12;
+		SetRoundTypeForCurrentRound();
+		for (FTreadM1PlayerState& Player : MatchState.Players) Player.Health = Player.bIsHuman ? 80 : 20;
+		DeployAndStartBattle(TEXT("m2cap-r12-deploy"));
+		ResolveBattle(TEXT("m2cap-r12-resolve"));
+		SeedPactLayersForTest(TEXT("P0"), GetHiddenUnlockLayers());
+		P0->Health = FMath::Max(P0->Health, 80);
+		AdvanceToNextRound(TEXT("m2cap-r12-next"));
 		MatchState.PhaseTimeRemainingSec = 300.0f;
 	}
 	UE_LOG(LogTemp, Display, TEXT("Tread M2 showcase %s: core=%s stacker=%s partner=%s board=%d bench=%d log=%d"), *Stage, *CorePact, *Stacker,

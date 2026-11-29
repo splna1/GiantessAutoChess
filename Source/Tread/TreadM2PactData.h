@@ -35,6 +35,10 @@ struct FTreadM2Effect
 	int32 OnRound = 0;
 	int32 Capital = 0;
 	double SingleActiveAmount = 0.0;
+	// document/193 strategy rewrite ops (DucklordBounty / CoachBet; the pending battle-batch rewrites reuse them).
+	double Handicap = 0.0;
+	int32 FromRound = 0;
+	int32 EveryRounds = 0;
 };
 
 struct FTreadM2Condition
@@ -146,6 +150,8 @@ struct FTreadM2PactDef
 	FString Kind;
 	TArray<int32> Thresholds;
 	TArray<FString> TierTexts;
+	/** Pacts.json "description": every tier text plus the pact's standing rules, " / " separated. */
+	FString Description;
 	/** Ops per tier (index 0 = first threshold). Only the highest active tier's ops apply. */
 	TArray<TArray<FTreadM2Effect>> TierOps;
 	bool bCountsBench = false;
@@ -299,6 +305,9 @@ struct FTreadM4ScriptedOpponent
 	int32 WinFunds = 0;
 	int32 WinDamageBase = 0;
 	int32 WinDamagePerSurvivor = 0;
+	/** document/251: hidden-stage bosses scale their units' attack and health on top of the card stats. */
+	float AttackMul = 1.0f;
+	float HealthMul = 1.0f;
 };
 
 /** M4 Campaign16.json: one campaign stage and its rule modifiers (mapping in Tools/m4/build_campaign_data.py). */
@@ -350,6 +359,11 @@ public:
 	TArray<FTreadM4ScriptedOpponent> Garrisons;
 	TArray<FTreadM4ScriptedOpponent> Leaders;
 	FString DefaultLeaderId;
+	/** document/251: LeaderRounds.json "hiddenStage" - unlocked after round 12 by the total active pact layers.
+	 *  HiddenBosses[i].Round is the hidden round number (1-based). */
+	int32 HiddenUnlockLayers = 799;
+	TArray<FTreadM4ScriptedOpponent> HiddenBosses;
+	const FTreadM4ScriptedOpponent* FindHiddenBoss(int32 HiddenRound) const { return HiddenBosses.FindByPredicate([HiddenRound](const FTreadM4ScriptedOpponent& O) { return O.Round == HiddenRound; }); }
 	TArray<FTreadM4CampaignStage> CampaignStages;
 	const FTreadM4CampaignStage* FindStage(int32 Index) const { return CampaignStages.FindByPredicate([Index](const FTreadM4CampaignStage& S) { return S.Index == Index; }); }
 	const FTreadM4ScriptedOpponent* FindGarrison(int32 Round) const { return Garrisons.FindByPredicate([Round](const FTreadM4ScriptedOpponent& O) { return O.Round == Round; }); }

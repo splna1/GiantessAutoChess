@@ -7,7 +7,8 @@ Input:
   Content/Data/Generated/CharacterRosterMap.json              the 112 cards, for the opponent lineups
 Output:
   Content/Data/Generated/Campaign16.json     stages with the modifiers mapped onto Tread's rules (see MODIFIERS)
-  Content/Data/Generated/LeaderRounds.json   R1-R2 garrisons (PvE) and the R12 leader of every stage
+  Content/Data/Generated/LeaderRounds.json   R1-R2 garrisons (PvE), the R12 leader of every stage and the
+                                             document/251 hidden stage (three boss rounds after R12)
   Saved/Reports/M4_Campaign_Data_Validation.json
 
     python Tools/m4/build_campaign_data.py
@@ -89,8 +90,27 @@ def main():
                        "leaderId": leader_id, "board": "/Game/Tread/Maps/M3_Paris_Match",
                        "boardNote": "paris board for every stage until the stage's own city lands (plan M4: 可玩棋盘 + 地标标识)"})
 
+    # document/251: hidden stage. Unlocks after a won round 12 when the human's active pact layers total >= 799 (the
+    # owner's number; Stronghold-Protocol's single-player hidden core asks for > 350 after round 14). Three bosses with
+    # 3-star tier V/VI lineups; attack / health scale like the web version's enemy growth (atk x1.1^k, hp x1.2^k) on
+    # top of a high-difficulty base. Names are Tread's own placeholders.
+    hidden_names = ["隐秘关 I·残响守卫", "隐秘关 II·静默方阵", "隐秘关 III·终焉巨像"]
+    hidden = []
+    for k in range(3):
+        size = 8 + k
+        lineup = [{"characterId": c, "star": 3} for c in pick("VI", 3 + k, 40 + k) + pick("V", size - 3 - k, 50 + k)]
+        hidden.append({"round": k + 1, "opponentId": "hidden_boss_%d" % (k + 1), "kind": "Hidden",
+                       "displayName": hidden_names[k], "lineup": lineup,
+                       "health": 120 + 40 * k, "behavior": "FocusWeakest", "timeoutSec": 60,
+                       "attackMul": round(1.5 * 1.1 ** k, 3), "healthMul": round(2.0 * 1.2 ** k, 3),
+                       "settlement": {"lossBase": 8 + 2 * k, "lossPerSurvivor": 2, "winFunds": 6,
+                                      "winDamageBase": 10, "winDamagePerSurvivor": 4}})
+    hidden_stage = {"unlockLayers": 799, "afterRound": 12, "requires": "human alive, rank 1, sum of active pact stacks",
+                    "rounds": len(hidden), "bosses": hidden,
+                    "note": "document/251; failing a hidden round never undoes the base result"}
+
     ids = {r["characterId"] for r in roster}
-    used = [u["characterId"] for o in garrisons + leaders for u in o["lineup"]] + [g["extraUnitCharacterId"] for g in garrisons]
+    used = [u["characterId"] for o in garrisons + leaders + hidden for u in o["lineup"]] + [g["extraUnitCharacterId"] for g in garrisons]
     checks = {
         "stages_16": len(stages) == 16,
         "stage_indices_1_to_16": [s["index"] for s in stages] == list(range(1, 17)),
@@ -99,7 +119,9 @@ def main():
         "lineup_ids_in_roster": all(c in ids for c in used),
         "garrisons_r1_r2": [g["round"] for g in garrisons] == [1, 2],
         "settlement_fields": all(set(o["settlement"]) == {"lossBase", "lossPerSurvivor", "winFunds", "winDamageBase",
-                                                         "winDamagePerSurvivor"} for o in garrisons + leaders),
+                                                         "winDamagePerSurvivor"} for o in garrisons + leaders + hidden),
+        "hidden_three_bosses": [h["round"] for h in hidden] == [1, 2, 3],
+        "hidden_unique_lineups": all(len({u["characterId"] for u in h["lineup"]}) == len(h["lineup"]) for h in hidden),
     }
     ok = all(checks.values())
     dump(REPORT, {"schema": "Tread.M4.CampaignDataValidation.v1", "ok": ok, "checks": checks,
@@ -114,8 +136,9 @@ def main():
     dump(LEADERS, {"schemaVersion": "Tread.M4.LeaderRounds.v1",
                    "note": "Scripted opponents: R1-R2 garrisons (PvE) and one R12 leader per campaign stage; the free match "
                            "uses stage 1's leader. Placeholder lineups (M4), replaced by authored leaders later.",
-                   "garrisons": garrisons, "leaders": leaders, "defaultLeaderId": leaders[0]["opponentId"]})
-    print("CAMPAIGN ok stages=%d leaders=%d garrisons=%d" % (len(stages), len(leaders), len(garrisons)))
+                   "garrisons": garrisons, "leaders": leaders, "defaultLeaderId": leaders[0]["opponentId"],
+                   "hiddenStage": hidden_stage})
+    print("CAMPAIGN ok stages=%d leaders=%d garrisons=%d hidden=%d" % (len(stages), len(leaders), len(garrisons), len(hidden)))
     return 0
 
 

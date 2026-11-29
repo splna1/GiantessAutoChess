@@ -39,11 +39,8 @@ namespace
 		{
 			return nullptr;
 		}
-		for (TActorIterator<ATreadBuildingDestructionManager> It(World); It; ++It)
-		{
-			return *It;
-		}
-		return nullptr;
+		TActorIterator<ATreadBuildingDestructionManager> It(World);
+		return It ? *It : nullptr;
 	}
 }
 
@@ -111,6 +108,7 @@ void ATreadM3BoardPresenter::LoadPresentationTable()
 	if (!Table.IsValid()) UE_LOG(LogTemp, Warning, TEXT("Tread battle: BattlePresentation.json missing, using built-in timing"));
 	BoltBase = LoadObject<UMaterialInterface>(nullptr, BoltMaterialPath);
 	BoltMesh = LoadObject<UStaticMesh>(nullptr, BoltMeshPath);
+	LoadSkillVfxTable();
 	for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
 	{
 		const bool bNamed = It->GetName().Contains(TEXT("Board_Camera"))
@@ -378,6 +376,7 @@ void ATreadM3BoardPresenter::BeginBattle(const FTreadM1MatchState& State)
 		V.SkillLabel = Card ? Card->SkillName : FString();
 		V.SkillColor = ProfessionColor(V.Profession);
 	}
+	AssignSkillVfx();
 
 	// Only the human's pairing is on the board; its unit events, in Sequence order, are the whole timeline.
 	TArray<const FTreadM1BattleEvent*> Events;
@@ -387,6 +386,8 @@ void ATreadM3BoardPresenter::BeginBattle(const FTreadM1MatchState& State)
 		if (!Units.Contains(Event.SourceUnitInstanceId) || !Units.Contains(Event.TargetUnitInstanceId)) continue;
 		Events.Add(&Event);
 	}
+	SkillEventCount = 0;
+	for (const FTreadM1BattleEvent* Event : Events) SkillEventCount += Event->EventType == ETreadM1BattleEventType::SkillActivated ? 1 : 0;
 	Events.Sort([](const FTreadM1BattleEvent& A, const FTreadM1BattleEvent& B) { return A.Sequence < B.Sequence; });
 	int32 Exchanges = 0;
 	{
@@ -493,7 +494,12 @@ void ATreadM3BoardPresenter::BeginBattle(const FTreadM1MatchState& State)
 	Victory.Time = VictoryAt;
 	Cues.Add(Victory);
 	Cues.StableSort([](const FBattleCue& A, const FBattleCue& B) { return A.Time < B.Time; });
-	for (const FBattleCue& Cue : Cues) ++CueCountsByKind[Cue.Kind];
+	SkillCueCount = 0;
+	for (const FBattleCue& Cue : Cues)
+	{
+		++CueCountsByKind[Cue.Kind];
+		SkillCueCount += Cue.Kind == FBattleCue::Attack && Cue.bSkill ? 1 : 0;
+	}
 
 	// The winner is the resolver's verdict for the human (document/12 §5: never derived by the presentation).
 	WinnerSide = TEXT("draw");
@@ -511,7 +517,7 @@ void ATreadM3BoardPresenter::BeginBattle(const FTreadM1MatchState& State)
 		KillCamUnitId.Reset();
 	}
 	// Leader battles open on the audience camera; otherwise the first knockout gets a short close-up.
-	if (State.RoundType == ETreadM1RoundType::Leader) SetViewCamera(true, false);
+	if (State.RoundType == ETreadM1RoundType::Leader || State.RoundType == ETreadM1RoundType::Hidden) SetViewCamera(true, false);
 	if (UTreadAudioDirector* Audio = UTreadAudioDirector::Get(this)) Audio->StopVoice();
 }
 
@@ -654,13 +660,15 @@ void ATreadM3BoardPresenter::SteerUnit(const FString& Id, FUnitVisual& V, float 
 void ATreadM3BoardPresenter::TickBattle(float DeltaSeconds)
 {
 	BattleClock += DeltaSeconds;
+	TickSkillVfxCapture();
 	if (bForceAudienceCapture && BattleClock > 0.2f)
 	{
 		bForceAudienceCapture = false;
 		SetViewCamera(true, false);
 	}
 	const float Now = BattleClock;
-	if (!bBattleFinished && DeltaSeconds > 0.0f)
+	// document/214: frames frozen for the skill VFX evidence shots are not battle frames.
+	if (!bBattleFinished && DeltaSeconds > 0.0f && VfxShotStep < 0)
 	{
 		++BattleFrames;
 		BattleFrameSeconds += DeltaSeconds;
@@ -749,6 +757,13 @@ void ATreadM3BoardPresenter::TickBattle(float DeltaSeconds)
 				break;
 			}
 			}
+		}
+		// document/214: the skill effect starts just before the blow lands (never after it), whether or not the
+		// swing itself was played (a unit still busy with its last clip lands the blow without a new swing).
+		if (Cue.Kind == FBattleCue::Attack && Cue.bSkill && !Cue.bVfxDone &&
+			Now >= FMath::Max(Cue.Time, Cue.Time + Cue.HitDelay - static_cast<float>(JsonNum(Child(VfxTable, TEXT("defaults")), TEXT("leadSec"), 0.12))))
+		{
+			PlaySkillVfx(Cue);
 		}
 		if (Cue.Kind == FBattleCue::Attack && !Cue.bHitDone && Now >= Cue.Time + Cue.HitDelay)
 		{
@@ -845,13 +860,25 @@ void ATreadM3BoardPresenter::TickBattle(float DeltaSeconds)
 	{
 		KillShotUntil = -1.0f;
 		RestoreAudienceCameraHome();
-		const bool bLeader = Controller.IsValid() && Controller->MatchState.RoundType == ETreadM1RoundType::Leader;
+		const bool bLeader = Controller.IsValid() && (Controller->MatchState.RoundType == ETreadM1RoundType::Leader || Controller->MatchState.RoundType == ETreadM1RoundType::Hidden);
 		if (!bManualCamera && !bLeader) SetViewCamera(false, false);
 	}
 	if (!bBattleFinished && Now >= BattleEndAt)
 	{
 		bBattleFinished = true;
 		if (!bManualCamera) SetViewCamera(false, false);
+		// document/214: skill VFX acceptance report (-TreadSkillVfxReport[=name]); -TreadSkillVfxExit quits after it.
+		const TCHAR* Cmd = FCommandLine::Get();
+		if (!bVfxReportWritten && FCString::Strifind(Cmd, TEXT("TreadSkillVfxReport")))
+		{
+			bVfxReportWritten = true;
+			WriteSkillVfxReport();
+			if (FParse::Param(Cmd, TEXT("TreadSkillVfxExit")))
+			{
+				FTimerHandle ExitTimer;
+				GetWorldTimerManager().SetTimer(ExitTimer, FTimerDelegate::CreateLambda([]() { FPlatformMisc::RequestExit(false); }), 1.0f, false);
+			}
+		}
 		if (Controller.IsValid() && !bBattleNotified)
 		{
 			bBattleNotified = true;

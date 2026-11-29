@@ -30,6 +30,10 @@ struct FTreadM3UnitAnchor
 	FString SkillLabel;
 	FLinearColor SkillColor = FLinearColor::White;
 	float SkillAge01 = 1.0f;
+	/** document/251: ground point under the unit (HUD hit test and HP bars) and the replayed health (-1 = not hit yet). */
+	FVector FootWorld = FVector::ZeroVector;
+	int32 Health = -1;
+	int32 HealthMax = 0;
 };
 
 /** A damage / status number rising above a unit during the battle presentation (document/12 §6). */
@@ -80,7 +84,9 @@ public:
 	ATreadM3BoardPresenter();
 	virtual void Tick(float DeltaSeconds) override;
 
-	static constexpr float CellCm = 20000.0f;
+	/** Board layout: Paris uses 200 m cells around the world origin; Warsaw uses 80 m cells centred on its 24 cells. */
+	static float CellCm;
+	static FVector BoardOrigin;
 
 	static FVector UiCellToWorld(FIntPoint UiCell, float Z = 0.0f);
 	/** Ray from the viewport pixel through the scene onto the ground plane; false when it misses the 8x8 board. */
@@ -91,6 +97,8 @@ public:
 	void SetHoverCell(FIntPoint UiCell, bool bAllowed);
 	void SetDraggedUnit(const FString& UnitInstanceId) { DraggedUnitId = UnitInstanceId; }
 	void GetAnchors(TArray<FTreadM3UnitAnchor>& Out) const;
+	/** document/251: the four ground corners of one board row (UI row 0-7), for the front/back row bands. False on Warsaw. */
+	bool GetRowQuad(int32 Row, TArray<FVector>& OutCorners) const;
 	const FString& GetOpponentId() const { return OpponentId; }
 	int32 GetStarUpCount() const { return StarUpCount; }
 
@@ -171,6 +179,15 @@ private:
 		TArray<FName> QueuedClips;
 		FName Playing;
 		float Travelled = 0.0f;
+		// document/214: skill VFX picked for this battle (SkillVfx.json; first candidate no other unit uses).
+		FString VfxSystem;
+		FString VfxAnchor;
+		float VfxHeightFrac = 0.4f;
+		float VfxSizeFrac = 0.6f;
+		float VfxYawDeg = 0.0f;
+		float VfxRollDeg = 0.0f;
+		int32 SkillCasts = 0;
+		int32 SkillVfxPlayed = 0;
 	};
 
 	/** One step of the battle timeline, all derived from MatchState.BattleEvents (Sequence order). */
@@ -188,6 +205,7 @@ private:
 		float HitDelay = 0.8f;
 		bool bDone = false;
 		bool bHitDone = false;
+		bool bVfxDone = false;
 	};
 
 	struct FBolt
@@ -228,6 +246,12 @@ private:
 	void PlayClip(FUnitVisual& V, FName Name, bool bLoop, float Rate);
 	void SteerUnit(const FString& Id, FUnitVisual& V, float DeltaSeconds);
 	void LaunchBolt(const FString& From, const FString& To, const FLinearColor& Color, float Delay, float Duration);
+	// document/214: skill VFX (TreadM3SkillVfx.cpp, data Content/Data/Generated/SkillVfx.json).
+	void LoadSkillVfxTable();
+	void AssignSkillVfx();
+	void PlaySkillVfx(FBattleCue& Cue);
+	void TickSkillVfxCapture();
+	void WriteSkillVfxReport() const;
 	FVector ChestOf(const FUnitVisual& V) const;
 	float UnitHeight(const FUnitVisual& V) const;
 	void SetViewCamera(bool bAudience, bool bManual);
@@ -241,10 +265,13 @@ private:
 	float Timing(const TCHAR* Key, float Default) const;
 	float Movement(const TCHAR* Key, float Default) const;
 	// document/179: +20% visual scale so the giants read at the 1.7 km board camera (owner feedback "too small").
-	float StarScale(int32 Star) const { return BaseScale * 1.2f * (1.0f + 0.18f * (FMath::Clamp(Star, 1, 3) - 1)); }
+	// document/197: Warsaw uses 60 x 48 m cells and a 700 m camera, so scale down to the 100 m reference of 189.
+	float StarScale(int32 Star) const { return BaseScale * UnitScaleFactor * 1.2f * (1.0f + 0.18f * (FMath::Clamp(Star, 1, 3) - 1)); }
 
 	TWeakObjectPtr<ATreadM1MatchController> Controller;
 	TMap<FString, FUnitVisual> Units;
+	/** Warsaw: 0.62 so a 5-star giant is about 120 m on the 60 m deployment cells (document/189 reference). */
+	float UnitScaleFactor = 1.0f;
 	/** Highest star seen per owner + character (detects combines / star-ups). */
 	TMap<FString, int32> BestStar;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> HoverFrame;
@@ -320,4 +347,30 @@ private:
 	bool bManualCamera = false;
 	/** document/180: -TreadAudienceView defers the camera switch to the first battle tick. */
 	bool bForceAudienceCapture = false;
+
+	// --- document/214: skill VFX ---
+	TSharedPtr<FJsonObject> VfxTable;
+	UPROPERTY() TMap<FString, TObjectPtr<class UNiagaraSystem>> VfxSystems;
+	/** Live skill effects (auto-destroyed by Niagara when they finish). */
+	TArray<TWeakObjectPtr<class UNiagaraComponent>> VfxActive;
+	int32 SkillEventCount = 0;
+	int32 SkillCueCount = 0;
+	int32 SkillVfxCount = 0;
+	int32 SkillVfxMissing = 0;
+	/** Seconds between the skill blow landing and the effect starting (negative = before the blow). */
+	float SkillVfxWorstLagSec = -100.0f;
+	TArray<TSharedPtr<FJsonValue>> SkillVfxLog;
+	// -TreadSkillVfxShot=<prefix>: freeze at the first N skill effects and HighResShot each with the effect on and off.
+	FString VfxShotPrefix;
+	int32 VfxShotsWanted = 0;
+	int32 VfxShotsTaken = 0;
+	int32 VfxShotStep = -1;
+	double VfxShotStepAt = 0.0;
+	float VfxShotFreezeAt = -1.0f;
+	TArray<TWeakObjectPtr<class UNiagaraComponent>> VfxShotComponents;
+	FString VfxShotUnit;
+	UPROPERTY() TObjectPtr<ACameraActor> VfxShotCamera;
+	UPROPERTY() TObjectPtr<AActor> VfxShotPrevView;
+	bool bVfxEnabled = true;
+	bool bVfxReportWritten = false;
 };

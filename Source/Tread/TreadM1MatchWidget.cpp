@@ -12,6 +12,7 @@
 #include "Rendering/SlateRenderer.h"
 #include "Styling/CoreStyle.h"
 #include "TreadDragController.h"
+#include "Widgets/Input/SButton.h"
 #include "TreadM1PlayerController.h"
 #include "TreadM1MatchController.h"
 #include "TreadM3BoardPresenter.h"
@@ -349,13 +350,14 @@ UTreadM1MatchWidget::UTreadM1MatchWidget(const FObjectInitializer& ObjectInitial
 ATreadM1MatchController* UTreadM1MatchWidget::FindMatchController() const
 {
 	if (!GetWorld()) return nullptr;
-	for (TActorIterator<ATreadM1MatchController> It(GetWorld()); It; ++It) return *It;
-	return nullptr;
+	TActorIterator<ATreadM1MatchController> It(GetWorld());
+	return It ? *It : nullptr;
 }
 
 TSharedRef<SWidget> UTreadM1MatchWidget::RebuildWidget()
 {
 	ShopAvatarButtons.Reset(); BPButtons.Reset(); ShopButtons.Reset(); RankButtons.Reset(); BenchButtons.Reset(); ItemButtons.Reset(); StageButtons.Reset();
+	RewardButtons.Reset(); PactRowButtons.Reset(); UnitRewardButtons.Reset();
 	BuildInteractionLayer();
 	return Super::RebuildWidget();
 }
@@ -378,6 +380,9 @@ void UTreadM1MatchWidget::NativeConstruct()
 		bScoutOpen = true;
 		ScoutPlayerIndex = 0;
 	}
+	// document/251 capture evidence: -TreadHudOpen=unit|enemy|pact|guide opens a detail once the preparation board exists.
+	FString HudOpen;
+	if (FParse::Value(FCommandLine::Get(), TEXT("TreadHudOpen="), HudOpen)) PendingHudOpen = HudOpen.ToLower();
 	SetVisibility(ESlateVisibility::SelfHitTestInvisible);
 	if (Controller.IsValid())
 	{
@@ -414,6 +419,9 @@ bool UTreadM1MatchWidget::IsLongPress() const
 void UTreadM1MatchWidget::OpenPortraitDetail(const FString& CharacterId)
 {
 	DetailCharacterId = CharacterId;
+	DetailUnitId.Empty();
+	DetailUnitOwnerId.Empty();
+	DetailPactId.Empty();
 	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
@@ -439,6 +447,38 @@ void UTreadM1MatchWidget::SetPortraitDetailForTest(const FString& CharacterId)
 	else OpenPortraitDetail(CharacterId);
 }
 
+void UTreadM1MatchWidget::SetUnitDetailForTest(const FString& UnitInstanceId)
+{
+	if (UnitInstanceId.IsEmpty()) { DetailUnitId.Empty(); DetailUnitOwnerId.Empty(); Invalidate(EInvalidateWidgetReason::Paint); return; }
+	FString OwnerId;
+	if (FindAnyBoardUnit(UnitInstanceId, &OwnerId)) OpenUnitDetail(UnitInstanceId, OwnerId);
+}
+
+void UTreadM1MatchWidget::SetPactDetailForTest(const FString& PactId)
+{
+	if (PactId.IsEmpty()) { DetailPactId.Empty(); Invalidate(EInvalidateWidgetReason::Paint); return; }
+	OpenPactDetail(PactId);
+}
+
+void UTreadM1MatchWidget::OpenUnitDetail(const FString& UnitInstanceId, const FString& OwnerId)
+{
+	DetailUnitId = UnitInstanceId;
+	DetailUnitOwnerId = OwnerId;
+	DetailPactId.Empty();
+	DetailCharacterId.Empty();
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+void UTreadM1MatchWidget::OpenPactDetail(const FString& PactId)
+{
+	// A second click on the open pact closes it again.
+	DetailPactId = DetailPactId == PactId ? FString() : PactId;
+	DetailUnitId.Empty();
+	DetailUnitOwnerId.Empty();
+	DetailCharacterId.Empty();
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
 void UTreadM1MatchWidget::EnsureAudio()
 {
 	if (Audio || !Controller.IsValid()) return;
@@ -452,6 +492,43 @@ void UTreadM1MatchWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaT
 	if (!Controller.IsValid()) Controller = FindMatchController();
 	LayoutSize = MyGeometry.GetLocalSize();
 	LayoutScale = ShortestSideScale(LayoutSize);
+	if (const FTreadM1PlayerState* Human = GetHumanPlayer())
+	{
+		// A new combine reopens a deferred merge reward; a new match (counter back to 0) just resyncs.
+		if (Human->UnitRewardsEarned > SeenUnitRewardsEarned) bUnitRewardDeferred = false;
+		SeenUnitRewardsEarned = Human->UnitRewardsEarned;
+		if (Human->UnitRewardOffer.Num() == 0) bUnitRewardDeferred = false;
+		if (!PendingHudOpen.IsEmpty() && Controller.IsValid() && Controller->GetPhase() == ETreadM1Phase::Preparation && Human->BoardUnits.Num() > 0)
+		{
+			if (PendingHudOpen == TEXT("unit"))
+			{
+				// Prefer an equipped unit so the evidence shows the equipment list.
+				const FTreadM1UnitInstance* Pick = Human->BoardUnits.FindByPredicate([](const FTreadM1UnitInstance& U) { return U.EquipmentIds.Num() > 0; });
+				if (!Pick) Pick = &Human->BoardUnits[0];
+				OpenUnitDetail(Pick->UnitInstanceId, Human->PlayerId);
+			}
+			else if (PendingHudOpen == TEXT("enemy"))
+			{
+				if (const TArray<FTreadM1UnitInstance>* Enemy = OpponentBoardUnits())
+				{
+					if (Enemy->Num() > 0)
+					{
+						FString OwnerId;
+						FindAnyBoardUnit((*Enemy)[0].UnitInstanceId, &OwnerId);
+						OpenUnitDetail((*Enemy)[0].UnitInstanceId, OwnerId);
+					}
+				}
+			}
+			else if (PendingHudOpen == TEXT("pact"))
+			{
+				const TArray<FString> Ids = PactRowIds(*Human, false);
+				if (Ids.Num() > 0) OpenPactDetail(Ids[0]);
+			}
+			else if (PendingHudOpen == TEXT("guide")) OpenPactDetail(TEXT("__guide__"));
+			PendingHudOpen.Empty();
+		}
+	}
+	if (!DetailUnitId.IsEmpty() && !FindAnyBoardUnit(DetailUnitId)) { DetailUnitId.Empty(); DetailUnitOwnerId.Empty(); }
 	RefreshInteraction(LayoutSize);
 	if (APlayerController* PC = GetOwningPlayer())
 	{
@@ -463,9 +540,23 @@ void UTreadM1MatchWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaT
 	}
 }
 
-UButton* UTreadM1MatchWidget::MakeInvisibleButton(const FString& Name)
+void UTreadM1MatchWidget::BindDirectClick(UButton* Button, TFunction<void()> Action)
 {
-	UButton* Button = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), FName(*Name));
+	if (!Button) return;
+	if (TSharedPtr<SButton> SlateButton = StaticCastSharedPtr<SButton>(Button->GetCachedWidget()))
+	{
+		// Replace UButton's generic OnClicked path: the clicked button itself decides the action, so touch does not
+		// depend on hover state or a global pointer position.
+		SlateButton->SetOnClicked(FOnClicked::CreateLambda([Action = MoveTemp(Action)]()
+		{
+			Action();
+			return FReply::Handled();
+		}));
+	}
+}
+
+UButton* UTreadM1MatchWidget::MakeInvisibleButton(const FString& Name)
+{	UButton* Button = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), FName(*Name));
 	FButtonStyle Style;
 	Style.SetNormal(FSlateNoResource());
 	Style.SetHovered(FSlateNoResource());
@@ -490,33 +581,50 @@ void UTreadM1MatchWidget::BuildInteractionLayer()
 	for (int32 Index = 0; Index < 40; ++Index)
 	{
 		BPButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("BPCard_%02d"), Index)));
+		BindDirectClick(BPButtons.Last(), [this, Index]() { HandleBPCard(Index); });
 	}
 	for (int32 Index = 0; Index < 5; ++Index)
 	{
 		ShopButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("ShopCard_%02d"), Index)));
+		BindDirectClick(ShopButtons.Last(), [this, Index]() { HandleShopCard(Index); });
 		ShopAvatarButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("ShopAvatar_%02d"), Index)));
 	}
 	for (int32 Index = 0; Index < 4; ++Index)
 	{
 		RankButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("Rank_%02d"), Index)));
+		BindDirectClick(RankButtons.Last(), [this, Index]() { HandleRankCard(Index); });
 	}
 	// document/176: three hit boxes for the free reward choices.
 	for (int32 Index = 0; Index < 3; ++Index)
 	{
 		RewardButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("Reward_%02d"), Index)));
+		BindDirectClick(RewardButtons.Last(), [this, Index]() { HandleRewardCard(Index); });
 	}
 	for (int32 Index = 0; Index < 8; ++Index)
 	{
-		BenchButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("Bench_%02d"), Index)));
+		UButton* BenchButton = MakeInvisibleButton(FString::Printf(TEXT("Bench_%02d"), Index));
+		BenchButtons.Add(BenchButton);
+#if PLATFORM_ANDROID
+		// Touch has no hover: let the touch reach the player controller, which starts the drag from the finger position.
+		BenchButton->SetVisibility(ESlateVisibility::HitTestInvisible);
+#endif
 	}
 	ConfirmButton = MakeInvisibleButton(TEXT("BPConfirm"));
+	BindDirectClick(ConfirmButton, [this]() { HandleConfirm(); });
 	DeployButton = MakeInvisibleButton(TEXT("Deploy"));
+	BindDirectClick(DeployButton, [this]() { HandleDeploy(); });
 	ScoutCloseButton = MakeInvisibleButton(TEXT("ScoutClose"));
+	BindDirectClick(ScoutCloseButton, [this]() { HandleCloseScout(); });
 	ContinueButton = MakeInvisibleButton(TEXT("Continue"));
+	BindDirectClick(ContinueButton, [this]() { HandleContinue(); });
 	StartButton = MakeInvisibleButton(TEXT("StartParis"));
+	BindDirectClick(StartButton, [this]() { if (Controller.IsValid()) ShowCommandResult(Controller->BeginPreMatchBP(NextRequestId())); });
 	RefreshButton = MakeInvisibleButton(TEXT("RefreshShop"));
+	BindDirectClick(RefreshButton, [this]() { if (Controller.IsValid()) ShowCommandResult(Controller->RefreshShop(TEXT("P0"), NextRequestId())); });
 	LockButton = MakeInvisibleButton(TEXT("LockShop"));
+	BindDirectClick(LockButton, [this]() { if (Controller.IsValid()) ShowCommandResult(Controller->ToggleShopLock(TEXT("P0"), NextRequestId())); });
 	ExperienceButton = MakeInvisibleButton(TEXT("BuyExperience"));
+	BindDirectClick(ExperienceButton, [this]() { if (Controller.IsValid()) ShowCommandResult(Controller->BuyExperience(TEXT("P0"), NextRequestId())); });
 	BoardButton = MakeInvisibleButton(TEXT("BoardInput"));
 	for (int32 Index = 0; Index < InventorySlots; ++Index)
 	{
@@ -525,6 +633,7 @@ void UTreadM1MatchWidget::BuildInteractionLayer()
 	for (int32 Index = 0; Index < 16; ++Index)
 	{
 		StageButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("Stage_%02d"), Index + 1)));
+		BindDirectClick(StageButtons.Last(), [this, Index]() { if (Controller.IsValid()) ShowCommandResult(Controller->SelectCampaignStage(Index + 1, NextRequestId())); });
 	}
 	FreeMatchButton = MakeInvisibleButton(TEXT("FreeMatch"));
 	RosterButton = MakeInvisibleButton(TEXT("RosterOpen"));
@@ -537,6 +646,15 @@ void UTreadM1MatchWidget::BuildInteractionLayer()
 	FeedZoomButton = MakeInvisibleButton(TEXT("FeedZoom"));
 	PactZoomButton = MakeInvisibleButton(TEXT("PactZoom"));
 	SquadZoomButton = MakeInvisibleButton(TEXT("SquadZoom"));
+	// document/251: pact rows open the pact detail, the guide explains pacts / layers / rows, the merge reward is a 1-of-3 pick.
+	for (int32 Index = 0; Index < PactRowSlots; ++Index) PactRowButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("PactRow_%02d"), Index)));
+	PactGuideButton = MakeInvisibleButton(TEXT("PactGuide"));
+	HudDetailBlocker = MakeInvisibleButton(TEXT("HudDetailBlocker"));
+	PactDetailCloseButton = MakeInvisibleButton(TEXT("PactDetailClose"));
+	UnitDetailCloseButton = MakeInvisibleButton(TEXT("UnitDetailClose"));
+	for (int32 Index = 0; Index < 3; ++Index) UnitRewardButtons.Add(MakeInvisibleButton(FString::Printf(TEXT("UnitReward_%02d"), Index)));
+	UnitRewardLaterButton = MakeInvisibleButton(TEXT("UnitRewardLater"));
+	UnitRewardChipButton = MakeInvisibleButton(TEXT("UnitRewardChip"));
 }
 
 void UTreadM1MatchWidget::SetButtonRect(UButton* Button, const FVector2D& Position, const FVector2D& Size, int32 ZOrder) const
@@ -581,9 +699,12 @@ void UTreadM1MatchWidget::RefreshInteraction(const FVector2D& LocalSize)
 	const bool bRewardPlayer = Controller.IsValid() && Controller->MatchState.Players.Num() > 0;
 	const FTreadM1PlayerState* RewardP = bRewardPlayer ? &Controller->MatchState.Players[0] : nullptr;
 	const bool bRewardOpen = bPrep && !bModal && RewardP && RewardP->RewardOffer.Num() > 0 && !RewardP->bRewardClaimed;
+	const int32 RewardCount = RewardP ? FMath::Min(3, RewardP->RewardOffer.Num()) : 0;
+	const float RewardX0 = 960.0f - (28.0f + RewardCount * (ItemRewardCardW + 12.0f)) * 0.5f;
+	const float RewardH = ItemRewardCardHeight();
 	for (int32 Index = 0; Index < RewardButtons.Num(); ++Index)
 	{
-		SetButtonRect(RewardButtons[Index], RefVec(622 + Index * 188, 126), RefVec(176, 78), 25);
+		SetButtonRect(RewardButtons[Index], RefVec(RewardX0 + 16.0f + Index * (ItemRewardCardW + 12.0f), 126), RefVec(ItemRewardCardW, RewardH), 25);
 		const bool bHasChoice = RewardP && RewardP->RewardOffer.IsValidIndex(Index);
 		RewardButtons[Index]->SetVisibility(bRewardOpen && bHasChoice ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
 	}
@@ -599,7 +720,13 @@ void UTreadM1MatchWidget::RefreshInteraction(const FVector2D& LocalSize)
 	for (int32 Index = 0; Index < BenchButtons.Num(); ++Index)
 	{
 		SetButtonRect(BenchButtons[Index], RefVec(632 + Index * 108, 978), RefVec(100, 82), 22);
+#if PLATFORM_ANDROID
+		// Touch has no hover, so the controller starts the drag from the finger position; keep the button out of the
+		// hit-test path or it would eat the touch before the viewport sees it.
+		BenchButtons[Index]->SetVisibility((bPrep && !bModal) ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
+#else
 		BenchButtons[Index]->SetVisibility((bPrep && !bModal) ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+#endif
 		BenchButtons[Index]->SetIsEnabled(bPrep);
 	}
 	SetButtonRect(ConfirmButton, RefVec(1320, 956), RefVec(540, 64), 52);
@@ -636,7 +763,13 @@ void UTreadM1MatchWidget::RefreshInteraction(const FVector2D& LocalSize)
 		}
 	}
 	SetButtonRect(BoardButton, RefVec(BoardMin.X, BoardMin.Y), RefVec(BoardMax.X - BoardMin.X, BoardMax.Y - BoardMin.Y), 1);
+#if PLATFORM_ANDROID
+	// Touch is routed through ATreadM1PlayerController::InputTouch; keeping this hit-testable would swallow the press
+	// before the viewport sees it (and its hover-based handler never fires on touch).
+	BoardButton->SetVisibility(bPrep && !bModal ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed);
+#else
 	BoardButton->SetVisibility(bPrep && !bModal ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+#endif
 	const FTreadM1PlayerState* Human = GetHumanPlayer();
 	for (int32 Index = 0; Index < ItemButtons.Num(); ++Index)
 	{
@@ -662,7 +795,9 @@ void UTreadM1MatchWidget::RefreshInteraction(const FVector2D& LocalSize)
 	for (int32 Index = 0; Index < ZoomButtons.Num(); ++Index)
 	{
 		SetButtonRect(ZoomButtons[Index], RefVec(ZoomRects[Index].X, ZoomRects[Index].Y), RefVec(26, 26), 84);
-		ZoomButtons[Index]->SetVisibility(bBoardPanels ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+		// The pact panel only has a zoom button in its compact battle form; in preparation that spot is a pact row.
+		const bool bZoomShown = bBoardPanels && (ZoomButtons[Index] != PactZoomButton || IsPactPanelCompact());
+		ZoomButtons[Index]->SetVisibility(bZoomShown ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
 	}
 	SetButtonRect(AudienceButton, RefVec(1560, 440), RefVec(344, 56), 22);
 	AudienceButton->SetVisibility(Controller.IsValid() && Controller->GetPhase() == ETreadM1Phase::Battle && FindBoardPresenter()
@@ -675,6 +810,48 @@ void UTreadM1MatchWidget::RefreshInteraction(const FVector2D& LocalSize)
 	{
 		Button->SetVisibility(bRosterOpen ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
 	}
+	// ---- document/251 ----
+	const bool bBoardPhase = bPrep || bBattle;
+	// The board takes a plain click in the battle too (unit detail); only the preparation press starts a drag.
+#if !PLATFORM_ANDROID
+	BoardButton->SetVisibility(bBoardPhase && !bModal ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+#endif
+	const bool bCompactPacts = IsPactPanelCompact();
+	const FVector2D PactOrigin = bCompactPacts ? FVector2D(16, 548) : FVector2D(16, 196);
+	const TArray<FString> PactIds = Human && bBoardPhase ? PactRowIds(*Human, bCompactPacts) : TArray<FString>();
+	const bool bPactRows = bBoardPhase && !bModal && !(bCompactPacts && bPactPanelCollapsed);
+	for (int32 Index = 0; Index < PactRowButtons.Num(); ++Index)
+	{
+		SetButtonRect(PactRowButtons[Index], RefVec(PactOrigin.X + 12, PactOrigin.Y + (bCompactPacts ? 96 : 70) + Index * 40), RefVec(480, 36), 24);
+		const bool bRow = bPactRows && PactIds.IsValidIndex(Index) && Index < (bCompactPacts ? 6 : PactRowSlots);
+		PactRowButtons[Index]->SetVisibility(bRow ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	}
+	SetButtonRect(PactGuideButton, RefVec(PactOrigin.X + (bCompactPacts ? 222 : 186), PactOrigin.Y + 8), RefVec(112, 30), 24);
+	PactGuideButton->SetVisibility(bPactRows ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	FVector2D DetailPos, DetailSize;
+	DetailPanelRect(DetailPos, DetailSize);
+	const bool bDetail = bBoardPhase && !bModal && DetailSize.X > 0.0f;
+	SetButtonRect(HudDetailBlocker, RefVec(DetailPos.X, DetailPos.Y), RefVec(DetailSize.X, DetailSize.Y), 88);
+	HudDetailBlocker->SetVisibility(bDetail ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	const FVector2D ClosePos(DetailPos.X + DetailSize.X - 96, DetailPos.Y + 8);
+	SetButtonRect(PactDetailCloseButton, RefVec(ClosePos.X, ClosePos.Y), RefVec(84, 30), 89);
+	SetButtonRect(UnitDetailCloseButton, RefVec(ClosePos.X, ClosePos.Y), RefVec(84, 30), 89);
+	PactDetailCloseButton->SetVisibility(bDetail && !DetailPactId.IsEmpty() ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	UnitDetailCloseButton->SetVisibility(bDetail && !DetailUnitId.IsEmpty() ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	// Merge reward strip: three operator cards and "later"; a deferred offer leaves a chip next to the bench tab.
+	const bool bUnitStrip = bPrep && !bModal && IsUnitRewardStripOpen();
+	const float UnitTop = UnitRewardStripTop();
+	const float UnitX0 = 960.0f - UnitRewardStripW * 0.5f;
+	for (int32 Index = 0; Index < UnitRewardButtons.Num(); ++Index)
+	{
+		SetButtonRect(UnitRewardButtons[Index], RefVec(UnitX0 + 16 + Index * 212, UnitTop + 32), RefVec(200, 96), 26);
+		UnitRewardButtons[Index]->SetVisibility(bUnitStrip && Human && Human->UnitRewardOffer.IsValidIndex(Index) ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	}
+	SetButtonRect(UnitRewardLaterButton, RefVec(UnitX0 + 16 + 3 * 212, UnitTop + 32), RefVec(96, 44), 26);
+	UnitRewardLaterButton->SetVisibility(bUnitStrip ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+	SetButtonRect(UnitRewardChipButton, RefVec(728, 932), RefVec(250, 32), 26);
+	UnitRewardChipButton->SetVisibility(bPrep && !bModal && bUnitRewardDeferred && Human && Human->UnitRewardOffer.Num() > 0
+		? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
 	(void)LocalSize;
 }
 
@@ -686,9 +863,33 @@ void UTreadM1MatchWidget::HandleStateChanged()
 void UTreadM1MatchWidget::HandlePhaseChanged(ETreadM1Phase PreviousPhase, ETreadM1Phase NewPhase)
 {
 	if (NewPhase == ETreadM1Phase::Battle) { bScoutOpen = false; bRosterOpen = false; DetailCharacterId.Empty(); }
+	if (NewPhase != ETreadM1Phase::Preparation && NewPhase != ETreadM1Phase::Battle) { DetailUnitId.Empty(); DetailUnitOwnerId.Empty(); DetailPactId.Empty(); }
 	PhaseChangedAtSeconds = TreadUI::RealTime();
 	if (Audio) Audio->HandlePhaseChanged(PreviousPhase, NewPhase);
 	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+FVector2D UTreadM1MatchWidget::GetPointingScreenPosition() const
+{
+	if (const ATreadM1PlayerController* TreadPC = Cast<ATreadM1PlayerController>(GetOwningPlayer()))
+	{
+		FVector2D TouchPosition;
+		if (TreadPC->GetLastTouchScreenPosition(TouchPosition)) return TouchPosition;
+	}
+	if (APlayerController* PC = GetOwningPlayer())
+	{
+		float X = 0.0f;
+		float Y = 0.0f;
+		bool bPressed = false;
+		PC->GetInputTouchState(ETouchIndex::Touch1, X, Y, bPressed);
+		if (!FMath::IsNearlyZero(X) || !FMath::IsNearlyZero(Y)) return FVector2D(X, Y);
+	}
+	return FSlateApplication::IsInitialized() ? FSlateApplication::Get().GetCursorPos() : FVector2D::ZeroVector;
+}
+
+bool UTreadM1MatchWidget::IsButtonUnder(UButton* Button, const FVector2D& Pointer) const
+{
+	return Button && (Button->IsHovered() || Button->GetCachedGeometry().IsUnderLocation(Pointer));
 }
 
 void UTreadM1MatchWidget::HandleAnyClick()
@@ -697,13 +898,13 @@ void UTreadM1MatchWidget::HandleAnyClick()
 	if (APlayerController* PC = GetOwningPlayer())
 		if (UTreadDragController* Drag = PC->FindComponentByClass<UTreadDragController>())
 			if (Drag->WasLastReleaseDrag()) return;
-	if (StartButton->IsHovered()) { ShowCommandResult(Controller->BeginPreMatchBP(NextRequestId())); return; }
-	if (RosterButton && RosterButton->IsHovered()) { bRosterOpen = true; Invalidate(EInvalidateWidgetReason::Paint); return; }
-	if (BattleZoomButton && BattleZoomButton->IsHovered()) { bBattlePanelCollapsed = !bBattlePanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
-	if (FeedZoomButton && FeedZoomButton->IsHovered()) { bFeedPanelCollapsed = !bFeedPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
-	if (PactZoomButton && PactZoomButton->IsHovered()) { bPactPanelCollapsed = !bPactPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
-	if (SquadZoomButton && SquadZoomButton->IsHovered()) { bSquadPanelCollapsed = !bSquadPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
-	if (AudienceButton && AudienceButton->IsHovered())
+	if (IsButtonUnder(StartButton, GetPointingScreenPosition())) { ShowCommandResult(Controller->BeginPreMatchBP(NextRequestId())); return; }
+	if (RosterButton && IsButtonUnder(RosterButton, GetPointingScreenPosition())) { bRosterOpen = true; Invalidate(EInvalidateWidgetReason::Paint); return; }
+	if (BattleZoomButton && IsButtonUnder(BattleZoomButton, GetPointingScreenPosition())) { bBattlePanelCollapsed = !bBattlePanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
+	if (FeedZoomButton && IsButtonUnder(FeedZoomButton, GetPointingScreenPosition())) { bFeedPanelCollapsed = !bFeedPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
+	if (PactZoomButton && IsButtonUnder(PactZoomButton, GetPointingScreenPosition())) { bPactPanelCollapsed = !bPactPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
+	if (SquadZoomButton && IsButtonUnder(SquadZoomButton, GetPointingScreenPosition())) { bSquadPanelCollapsed = !bSquadPanelCollapsed; Invalidate(EInvalidateWidgetReason::Paint); return; }
+	if (AudienceButton && IsButtonUnder(AudienceButton, GetPointingScreenPosition()))
 	{
 		if (ATreadM3BoardPresenter* Presenter = FindBoardPresenter()) Presenter->ToggleAudienceCamera();
 		Invalidate(EInvalidateWidgetReason::Paint);
@@ -713,30 +914,60 @@ void UTreadM1MatchWidget::HandleAnyClick()
 	{
 		for (int32 Index = 0; Index < StageButtons.Num(); ++Index)
 		{
-			if (StageButtons[Index] && StageButtons[Index]->IsHovered()) { ShowCommandResult(Controller->SelectCampaignStage(Index + 1, NextRequestId())); return; }
+			if (StageButtons[Index] && IsButtonUnder(StageButtons[Index], GetPointingScreenPosition())) { ShowCommandResult(Controller->SelectCampaignStage(Index + 1, NextRequestId())); return; }
 		}
-		if (FreeMatchButton && FreeMatchButton->IsHovered()) { ShowCommandResult(Controller->SelectCampaignStage(0, NextRequestId())); return; }
+		if (FreeMatchButton && IsButtonUnder(FreeMatchButton, GetPointingScreenPosition())) { ShowCommandResult(Controller->SelectCampaignStage(0, NextRequestId())); return; }
 	}
 	if (bRosterOpen)
 	{
 		const int32 Pages = FMath::Max(1, FMath::DivideAndRoundUp(Controller->GetRosterCharacterIds().Num(), RosterPerPage));
-		if (RosterCloseButton->IsHovered()) bRosterOpen = false;
-		else if (RosterPrevButton->IsHovered()) RosterPage = (RosterPage + Pages - 1) % Pages;
-		else if (RosterNextButton->IsHovered()) RosterPage = (RosterPage + 1) % Pages;
+		if (IsButtonUnder(RosterCloseButton, GetPointingScreenPosition())) bRosterOpen = false;
+		else if (IsButtonUnder(RosterPrevButton, GetPointingScreenPosition())) RosterPage = (RosterPage + Pages - 1) % Pages;
+		else if (IsButtonUnder(RosterNextButton, GetPointingScreenPosition())) RosterPage = (RosterPage + 1) % Pages;
 		Invalidate(EInvalidateWidgetReason::Paint);
 		return;
+	}
+	// ---- document/251: detail panels, merge reward, pact rows (all above the shop / board hit boxes) ----
+	{
+		const FVector2D Pointer = GetPointingScreenPosition();
+		const FTreadM1PlayerState* Human = GetHumanPlayer();
+		if (IsButtonUnder(PactDetailCloseButton, Pointer)) { DetailPactId.Empty(); Invalidate(EInvalidateWidgetReason::Paint); return; }
+		if (IsButtonUnder(UnitDetailCloseButton, Pointer)) { DetailUnitId.Empty(); DetailUnitOwnerId.Empty(); Invalidate(EInvalidateWidgetReason::Paint); return; }
+		if (IsButtonUnder(HudDetailBlocker, Pointer)) return;
+		if (Human)
+		{
+			for (int32 Index = 0; Index < UnitRewardButtons.Num(); ++Index)
+			{
+				if (!IsButtonUnder(UnitRewardButtons[Index], Pointer)) continue;
+				ShowCommandResult(Controller->ChooseUnitReward(Human->PlayerId, Index, NextRequestId()));
+				return;
+			}
+		}
+		if (IsButtonUnder(UnitRewardLaterButton, Pointer)) { bUnitRewardDeferred = true; Invalidate(EInvalidateWidgetReason::Paint); return; }
+		if (IsButtonUnder(UnitRewardChipButton, Pointer)) { bUnitRewardDeferred = false; Invalidate(EInvalidateWidgetReason::Paint); return; }
+		if (IsButtonUnder(PactGuideButton, Pointer)) { OpenPactDetail(TEXT("__guide__")); return; }
+		if (Human)
+		{
+			const TArray<FString> Ids = PactRowIds(*Human, IsPactPanelCompact());
+			for (int32 Index = 0; Index < PactRowButtons.Num(); ++Index)
+			{
+				if (!IsButtonUnder(PactRowButtons[Index], Pointer)) continue;
+				if (Ids.IsValidIndex(Index)) OpenPactDetail(Ids[Index]);
+				return;
+			}
+		}
 	}
 	// M4 portrait detail: a long press on the detail image or on any avatar closes it; a short click on the detail image
 	// does nothing; a long press on an avatar never buys or selects.
 	const bool bLongPress = IsLongPress();
-	if (DetailButton && DetailButton->IsHovered())
+	if (DetailButton && IsButtonUnder(DetailButton, GetPointingScreenPosition()))
 	{
 		if (bLongPress) ClosePortraitDetail();
 		return;
 	}
 	for (int32 Index = 0; Index < ShopAvatarButtons.Num(); ++Index)
 	{
-		if (!ShopAvatarButtons[Index] || !ShopAvatarButtons[Index]->IsHovered()) continue;
+		if (!ShopAvatarButtons[Index] || !IsButtonUnder(ShopAvatarButtons[Index], GetPointingScreenPosition())) continue;
 		if (bLongPress) { if (!DetailCharacterId.IsEmpty()) ClosePortraitDetail(); return; }
 		const FTreadM1PlayerState* Human = GetHumanPlayer();
 		if (Human && Human->Shop.Slots.IsValidIndex(Index) && !Human->Shop.Slots[Index].bIsSold && Controller->MatchState.Phase == ETreadM1Phase::Preparation)
@@ -747,24 +978,24 @@ void UTreadM1MatchWidget::HandleAnyClick()
 	{
 		for (int32 Index = 0; Index < BenchButtons.Num(); ++Index)
 		{
-			if (BenchButtons[Index] && BenchButtons[Index]->IsHovered())
+			if (BenchButtons[Index] && IsButtonUnder(BenchButtons[Index], GetPointingScreenPosition()))
 			{
 				if (!DetailCharacterId.IsEmpty()) ClosePortraitDetail();
 				return;
 			}
 		}
 	}
-	if (RefreshButton->IsHovered()) { ShowCommandResult(Controller->RefreshShop(TEXT("P0"), NextRequestId())); return; }
-	if (LockButton->IsHovered()) { ShowCommandResult(Controller->ToggleShopLock(TEXT("P0"), NextRequestId())); return; }
-	if (ExperienceButton->IsHovered()) { ShowCommandResult(Controller->BuyExperience(TEXT("P0"), NextRequestId())); return; }
-	for (int32 Index = 0; Index < BPButtons.Num(); ++Index) if (BPButtons[Index] && BPButtons[Index]->IsHovered()) { HandleBPCard(Index); return; }
+	if (IsButtonUnder(RefreshButton, GetPointingScreenPosition())) { ShowCommandResult(Controller->RefreshShop(TEXT("P0"), NextRequestId())); return; }
+	if (IsButtonUnder(LockButton, GetPointingScreenPosition())) { ShowCommandResult(Controller->ToggleShopLock(TEXT("P0"), NextRequestId())); return; }
+	if (IsButtonUnder(ExperienceButton, GetPointingScreenPosition())) { ShowCommandResult(Controller->BuyExperience(TEXT("P0"), NextRequestId())); return; }
+	for (int32 Index = 0; Index < BPButtons.Num(); ++Index) if (BPButtons[Index] && IsButtonUnder(BPButtons[Index], GetPointingScreenPosition())) { HandleBPCard(Index); return; }
 	// document/176: claiming a free reward must win over the shop card drawn underneath it.
-	for (int32 Index = 0; Index < RewardButtons.Num(); ++Index) if (RewardButtons[Index] && RewardButtons[Index]->IsHovered()) { HandleRewardCard(Index); return; }
-	for (int32 Index = 0; Index < ShopButtons.Num(); ++Index) if (ShopButtons[Index] && ShopButtons[Index]->IsHovered()) { HandleShopCard(Index); return; }
-	for (int32 Index = 0; Index < RankButtons.Num(); ++Index) if (RankButtons[Index] && RankButtons[Index]->IsHovered()) { HandleRankCard(Index); return; }
+	for (int32 Index = 0; Index < RewardButtons.Num(); ++Index) if (RewardButtons[Index] && IsButtonUnder(RewardButtons[Index], GetPointingScreenPosition())) { HandleRewardCard(Index); return; }
+	for (int32 Index = 0; Index < ShopButtons.Num(); ++Index) if (ShopButtons[Index] && IsButtonUnder(ShopButtons[Index], GetPointingScreenPosition())) { HandleShopCard(Index); return; }
+	for (int32 Index = 0; Index < RankButtons.Num(); ++Index) if (RankButtons[Index] && IsButtonUnder(RankButtons[Index], GetPointingScreenPosition())) { HandleRankCard(Index); return; }
 	for (int32 Index = 0; Index < ItemButtons.Num(); ++Index)
 	{
-		if (ItemButtons[Index] && ItemButtons[Index]->IsHovered())
+		if (ItemButtons[Index] && IsButtonUnder(ItemButtons[Index], GetPointingScreenPosition()))
 		{
 			PendingItemIndex = PendingItemIndex == Index ? INDEX_NONE : Index;
 			StatusMessage = PendingItemIndex == INDEX_NONE ? FString() : TEXT("已选中装备：点击备战席单位装备");
@@ -772,11 +1003,43 @@ void UTreadM1MatchWidget::HandleAnyClick()
 			return;
 		}
 	}
-	for (int32 Index = 0; Index < BenchButtons.Num(); ++Index) if (BenchButtons[Index] && BenchButtons[Index]->IsHovered()) { HandleBenchCard(Index); return; }
-	if (ConfirmButton && ConfirmButton->IsHovered()) { HandleConfirm(); return; }
-	if (DeployButton && DeployButton->IsHovered()) { HandleDeploy(); return; }
-	if (ScoutCloseButton && ScoutCloseButton->IsHovered()) { HandleCloseScout(); return; }
-	if (ContinueButton && ContinueButton->IsHovered()) { HandleContinue(); return; }
+	for (int32 Index = 0; Index < BenchButtons.Num(); ++Index) if (BenchButtons[Index] && IsButtonUnder(BenchButtons[Index], GetPointingScreenPosition())) { HandleBenchCard(Index); return; }
+	if (ConfirmButton && IsButtonUnder(ConfirmButton, GetPointingScreenPosition())) { HandleConfirm(); return; }
+	if (DeployButton && IsButtonUnder(DeployButton, GetPointingScreenPosition())) { HandleDeploy(); return; }
+	if (ScoutCloseButton && IsButtonUnder(ScoutCloseButton, GetPointingScreenPosition())) { HandleCloseScout(); return; }
+	if (ContinueButton && IsButtonUnder(ContinueButton, GetPointingScreenPosition())) { HandleContinue(); return; }
+	// document/251: a click (not a drag) on the board opens the detail of the unit under the pointer, own or enemy, in the
+	// preparation and in the battle; a click on empty ground closes it.
+	if (BoardButton && IsButtonUnder(BoardButton, GetPointingScreenPosition())
+		&& (Controller->GetPhase() == ETreadM1Phase::Preparation || Controller->GetPhase() == ETreadM1Phase::Battle))
+	{
+		if (Controller->GetPhase() == ETreadM1Phase::Preparation && PendingItemIndex != INDEX_NONE)
+		{
+			// A selected inventory item also goes onto a clicked board unit of the player's own.
+			FString UnitId, OwnerId;
+			const FTreadM1PlayerState* Human = GetHumanPlayer();
+			if (Human && PickBoardUnitAt(GetPointingScreenPosition(), UnitId, OwnerId) && OwnerId == Human->PlayerId && Human->EquipmentIds.IsValidIndex(PendingItemIndex))
+			{
+				const FString ItemId = Human->EquipmentIds[PendingItemIndex];
+				PendingItemIndex = INDEX_NONE;
+				ShowCommandResult(Controller->EquipItem(Human->PlayerId, ItemId, UnitId, NextRequestId()));
+				return;
+			}
+		}
+		FString UnitId, OwnerId;
+		if (PickBoardUnitAt(GetPointingScreenPosition(), UnitId, OwnerId))
+		{
+			if (UnitId == DetailUnitId) { DetailUnitId.Empty(); DetailUnitOwnerId.Empty(); Invalidate(EInvalidateWidgetReason::Paint); }
+			else OpenUnitDetail(UnitId, OwnerId);
+		}
+		else if (!DetailUnitId.IsEmpty() || !DetailPactId.IsEmpty())
+		{
+			DetailUnitId.Empty();
+			DetailUnitOwnerId.Empty();
+			DetailPactId.Empty();
+			Invalidate(EInvalidateWidgetReason::Paint);
+		}
+	}
 }
 
 void UTreadM1MatchWidget::HandleAnyPressed()
@@ -874,6 +1137,8 @@ void UTreadM1MatchWidget::HandleConfirm()
 }
 
 void UTreadM1MatchWidget::HandleDeploy() { if (Controller.IsValid()) ShowCommandResult(Controller->DeployAndStartBattle(NextRequestId())); }
+
+void UTreadM1MatchWidget::HandleDeployClick() { HandleDeploy(); }
 void UTreadM1MatchWidget::HandleCloseScout() { bScoutOpen = false; Invalidate(EInvalidateWidgetReason::Paint); }
 void UTreadM1MatchWidget::HandleContinue()
 {
@@ -952,7 +1217,7 @@ FString UTreadM1MatchWidget::RoundLabel() const
 {
 	if (!Controller.IsValid()) return TEXT("M1");
 	const FString Round = EnumTail(UEnum::GetValueAsString(Controller->MatchState.RoundType));
-	return FString::Printf(TEXT("第 %d / 12 回合 · %s"), Controller->MatchState.RoundIndex, *Round);
+	return FString::Printf(TEXT("第 %d / %d 回合 · %s"), Controller->MatchState.RoundIndex, Controller->MatchState.TotalRounds, *Round);
 }
 
 const FTreadM1PlayerState* UTreadM1MatchWidget::GetHumanPlayer() const
@@ -1159,6 +1424,13 @@ void UTreadM1MatchWidget::DrawAll(const FGeometry& Geometry, FSlateWindowElement
 	else if (Controller->MatchState.Phase == ETreadM1Phase::Preparation) DrawPreparation(Geometry, Out, Layer + 20);
 	else if (Controller->MatchState.Phase == ETreadM1Phase::Battle) DrawBattle(Geometry, Out, Layer + 40);
 	else DrawResult(Geometry, Out, Layer + 60);
+	if (bBoardPhase && !bScoutOpen)
+	{
+		// document/251: unit / pact detail above every board panel, below the roster and the portrait detail.
+		if (!DetailPactId.IsEmpty()) DrawPactDetail(Geometry, Out, Layer + 74);
+		else if (!DetailUnitId.IsEmpty()) DrawUnitDetail(Geometry, Out, Layer + 74);
+	}
+	if (bBoardPhase) DrawHiddenStageBanner(Geometry, Out, Layer + 16);
 	if (bRosterOpen) DrawRoster(Geometry, Out, Layer + 80);
 	if (!DetailCharacterId.IsEmpty()) DrawPortraitDetail(Geometry, Out, Layer + 90);
 	DrawStatus(Out, Geometry, Layer + 98);
@@ -1199,7 +1471,8 @@ void UTreadM1MatchWidget::DrawBase(const FGeometry& Geometry, FSlateWindowElemen
 	const FString RoundNumber = FString::Printf(TEXT("%02d"), Controller->MatchState.RoundIndex);
 	DrawText(Out, Geometry, Layer + 2, RoundNumber, RefVec(792, 38), 34, TreadUI::Ink, EFontRole::Stencil);
 	const float RoundX = 792.0f + MeasureText(RoundNumber, 34, EFontRole::Stencil) + 8.0f;
-	DrawText(Out, Geometry, Layer + 2, TEXT("/ 12"), RefVec(RoundX, 60), 16, InkDim, EFontRole::MonoBold);
+	DrawText(Out, Geometry, Layer + 2, FString::Printf(TEXT("/ %d"), Controller->MatchState.TotalRounds), RefVec(RoundX, 60), 16,
+		Controller->MatchState.bHiddenStageUnlocked ? TreadUI::Red : InkDim, EFontRole::MonoBold);
 	DrawDivider(Out, Geometry, Layer + 2, RefVec(966, 24), RefVec(1, 58), TreadUI::InkA(0.3f));
 	const float Remaining = Controller->MatchState.PhaseTimeRemainingSec;
 	DrawText(Out, Geometry, Layer + 2, TEXT("TIMER · 倒计时"), RefVec(990, 22), 12, InkDim, EFontRole::Mono, FVector2D(150.0f, 20.0f));
@@ -1482,23 +1755,41 @@ void UTreadM1MatchWidget::DrawBoard(const FGeometry& Geometry, FSlateWindowEleme
 		Presenter->GetAnchors(Anchors);
 		APlayerController* PC = GetOwningPlayer();
 		const bool bShowPlate = Controller->GetPhase() == ETreadM1Phase::Preparation;
-		const auto FindUnit = [this](const FString& UnitInstanceId) -> const FTreadM1UnitInstance*
-		{
-			for (const FTreadM1PlayerState& Player : Controller->MatchState.Players)
-			{
-				for (const FTreadM1UnitInstance& Unit : Player.BoardUnits)
-				{
-					if (Unit.UnitInstanceId == UnitInstanceId) return &Unit;
-				}
-			}
-			return nullptr;
-		};
+		// document/251: front / back row bands under everything else the board draws.
+		DrawRowBands(Geometry, Out, Layer, Presenter);
 		for (const FTreadM3UnitAnchor& A : Anchors)
 		{
 			FVector2D Screen;
 			if (!PC || !UGameplayStatics::ProjectWorldToScreen(PC, A.HeadWorld, Screen, true)) continue;
 			const FVector2D Local = ScreenToDesign(Geometry, Screen);
-			const FTreadM1UnitInstance* Unit = bShowPlate ? FindUnit(A.UnitInstanceId) : nullptr;
+			FString OwnerId;
+			const FTreadM1UnitInstance* AnyUnit = FindAnyBoardUnit(A.UnitInstanceId, &OwnerId);
+			const FTreadM1UnitInstance* Unit = bShowPlate ? AnyUnit : nullptr;
+			const bool bSelected = A.UnitInstanceId == DetailUnitId;
+			if (AnyUnit && !A.bDead)
+			{
+				// document/251: a health bar with the number on every unit, player blue / enemy red, in preparation and battle.
+				int32 Health = 0, MaxHealth = 0;
+				GetShownUnitHealth(OwnerId, A.UnitInstanceId, Health, MaxHealth, &A);
+				const float Fraction = MaxHealth > 0 ? FMath::Clamp(static_cast<float>(Health) / MaxHealth, 0.0f, 1.0f) : 1.0f;
+				const FLinearColor Bar = A.bEnemy ? TreadUI::Red : TreadUI::PlayerInk;
+				DrawBlock(Out, Geometry, Layer + 1, RefVec(Local.X - 48, Local.Y), RefVec(96, 18), TreadUI::InkA(0.88f), bSelected ? 2.0f : 0.0f, TreadUI::Amber);
+				DrawBlock(Out, Geometry, Layer + 2, RefVec(Local.X - 46, Local.Y + 2), RefVec(92 * Fraction, 14), Bar);
+				DrawText(Out, Geometry, Layer + 3, FString::Printf(TEXT("%d/%d"), Health, MaxHealth), RefVec(Local.X, Local.Y + 1), 11, TreadUI::PaperL,
+					EFontRole::MonoBold, FVector2D(2000.0f, 200.0f), EHudText::Center | EHudText::Shadow);
+				// document/251: the equipment of every board unit (own and enemy) as chips under the bar during preparation.
+				if (bShowPlate)
+				{
+					for (int32 Item = 0; Item < AnyUnit->EquipmentIds.Num() && Item < 3; ++Item)
+					{
+						const FTreadM2Item* Data = Controller->FindItemData(AnyUnit->EquipmentIds[Item]);
+						const float ChipY = Local.Y + 20 + Item * 19;
+						DrawBlock(Out, Geometry, Layer + 1, RefVec(Local.X - 56, ChipY), RefVec(112, 18), TreadUI::WithAlpha(TreadUI::PaperL, 0.92f), 1.0f, TreadUI::Ink);
+						DrawText(Out, Geometry, Layer + 3, TEXT("◆") + (Data ? Data->DisplayName : AnyUnit->EquipmentIds[Item]), RefVec(Local.X - 52, ChipY + 2), 11,
+							TreadUI::Ink, EFontRole::SansBold, FVector2D(104.0f, 16.0f));
+					}
+				}
+			}
 			if (Unit)
 			{
 				// Label plate: player PlayerInk, enemy Red (both 90%); the text is PaperL.
@@ -1540,10 +1831,23 @@ void UTreadM1MatchWidget::DrawBoard(const FGeometry& Geometry, FSlateWindowEleme
 		FLinearColor Tint = bHuman ? TreadUI::Player : TreadUI::Red;
 		if (Drag && Drag->IsDragging() && Drag->GetSourceUnitInstanceId() == Unit.UnitInstanceId) Tint.A = 0.35f;
 		const FLinearColor TextTone = bHuman ? TreadUI::Ink : TreadUI::PaperL;
-		DrawBlock(Out, Geometry, Layer + 1, RefVec(X, Y), RefVec(73, 73), Tint, 2.0f, TreadUI::Ink);
-		DrawText(Out, Geometry, Layer + 3, Unit.CharacterId, RefVec(X + 5, Y + 10), 13, TextTone, EFontRole::MonoBold, FVector2D(64.0f, 22.0f));
-		DrawText(Out, Geometry, Layer + 3, FString::Printf(TEXT("%s  ★%d"), *Unit.OperatorTier, Unit.UnitStar), RefVec(X + 5, Y + 40), 15, TextTone, EFontRole::MonoBold, FVector2D(64.0f, 24.0f));
+		DrawBlock(Out, Geometry, Layer + 1, RefVec(X, Y), RefVec(73, 73), Tint, 2.0f, Unit.UnitInstanceId == DetailUnitId ? TreadUI::Amber : TreadUI::Ink);
+		DrawText(Out, Geometry, Layer + 3, Unit.CharacterId, RefVec(X + 5, Y + 4), 13, TextTone, EFontRole::MonoBold, FVector2D(64.0f, 22.0f));
+		DrawText(Out, Geometry, Layer + 3, FString::Printf(TEXT("%s  ★%d"), *Unit.OperatorTier, Unit.UnitStar), RefVec(X + 5, Y + 24), 15, TextTone, EFontRole::MonoBold, FVector2D(64.0f, 24.0f));
+		if (Unit.EquipmentIds.Num() > 0)
+			DrawText(Out, Geometry, Layer + 3, FString::Printf(TEXT("◆%d"), Unit.EquipmentIds.Num()), RefVec(X + 68, Y + 4), 12, TextTone, EFontRole::MonoBold, FVector2D(2000.0f, 200.0f), EHudText::Right);
+		// document/251: health bar with the number at the bottom of the block.
+		FString OwnerId;
+		FindAnyBoardUnit(Unit.UnitInstanceId, &OwnerId);
+		int32 Health = 0, MaxHealth = 0;
+		GetShownUnitHealth(OwnerId, Unit.UnitInstanceId, Health, MaxHealth);
+		const float Fraction = MaxHealth > 0 ? FMath::Clamp(static_cast<float>(Health) / MaxHealth, 0.0f, 1.0f) : 1.0f;
+		DrawBlock(Out, Geometry, Layer + 2, RefVec(X + 3, Y + 52), RefVec(67, 18), TreadUI::InkA(0.88f));
+		DrawBlock(Out, Geometry, Layer + 3, RefVec(X + 4, Y + 53), RefVec(65 * Fraction, 16), bHuman ? TreadUI::PlayerInk : TreadUI::RedD);
+		DrawText(Out, Geometry, Layer + 4, FString::Printf(TEXT("%d/%d"), Health, MaxHealth), RefVec(X + 36, Y + 54), 11, TreadUI::PaperL, EFontRole::MonoBold,
+			FVector2D(2000.0f, 200.0f), EHudText::Center);
 	};
+	DrawRowBands(Geometry, Out, Layer, nullptr);
 	for (const FTreadM1UnitInstance& Unit : P->BoardUnits) DrawUnit(Unit, Unit.BoardCell, true);
 	FString OpponentId = TEXT("P1");
 	for (const FTreadM1BattlePairing& Pair : Controller->MatchState.LastBattleResult.Pairings)
@@ -1681,6 +1985,7 @@ void UTreadM1MatchWidget::DrawPreparation(const FGeometry& Geometry, FSlateWindo
 	DrawButton(Out, Geometry, Layer + 2, RefVec(1720, 996), RefVec(150, 50), TEXT("部署"), TEXT("В БОЙ"), EHudButton::Primary, DeployButton, true, 20.0f);
 	if (P) DrawInventory(Geometry, Out, Layer + 1, *P);
 	DrawRewardOffer(Geometry, Out, Layer + 2);
+	DrawUnitRewardOffer(Geometry, Out, Layer + 10);
 	DrawButton(Out, Geometry, Layer + 2, RefVec(330, 990), RefVec(140, 50), TEXT("名册审核"), FString(), EHudButton::Secondary, RosterButton, true, 17.0f);
 
 	// M4 card tooltip: the hovered shop card or bench unit, unless a drag is in progress.
@@ -1810,26 +2115,40 @@ void UTreadM1MatchWidget::DrawRewardOffer(const FGeometry& Geometry, FSlateWindo
 	const FTreadM1PlayerState* P = GetHumanPlayer();
 	if (!P || P->RewardOffer.Num() == 0 || P->bRewardClaimed) return;
 	const int32 Count = FMath::Min(3, P->RewardOffer.Num());
-	const float StripW = 32.0f + Count * 188.0f;
+	// document/251: the cards grow to the longest effect text, so the full text is readable before choosing.
+	const float CardH = ItemRewardCardHeight();
+	const float StripW = 28.0f + Count * (ItemRewardCardW + 12.0f);
 	const float X0 = 960.0f - StripW * 0.5f;
-	DrawPaper(Out, Geometry, Layer, RefVec(X0, 94), RefVec(StripW, 118), false);
+	DrawPaper(Out, Geometry, Layer, RefVec(X0, 94), RefVec(StripW, CardH + 40.0f), false);
 	DrawBlock(Out, Geometry, Layer + 1, RefVec(X0 + 12, 100), RefVec(6, 18), TreadUI::Red);
 	DrawText(Out, Geometry, Layer + 2, TEXT("战术补给 // 三选一 · 免费"), RefVec(X0 + 26, 98), 15, TreadUI::Ink, EFontRole::SansBlack);
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
 		const FString& ItemId = P->RewardOffer[Index];
 		const FTreadM2Item* Item = Controller.IsValid() ? Controller->FindItemData(ItemId) : nullptr;
-		const float X = X0 + 20.0f + Index * 188.0f;
+		const float X = X0 + 16.0f + Index * (ItemRewardCardW + 12.0f);
 		const bool bHovered = RewardButtons.IsValidIndex(Index) && RewardButtons[Index]->IsHovered();
-		DrawBlock(Out, Geometry, Layer + 2, RefVec(X, 126), RefVec(176, 78), TreadUI::Paper,
+		DrawBlock(Out, Geometry, Layer + 2, RefVec(X, 126), RefVec(ItemRewardCardW, CardH), TreadUI::Paper,
 			bHovered ? 3.0f : 2.0f, bHovered ? TreadUI::Red : TreadUI::Ink);
-		DrawText(Out, Geometry, Layer + 4, Item ? Item->DisplayName : ItemId, RefVec(X + 10, 131), 14, TreadUI::Ink,
-			EFontRole::SansBlack, FVector2D(126.0f, 20.0f));
+		DrawText(Out, Geometry, Layer + 4, Item ? Item->DisplayName : ItemId, RefVec(X + 10, 131), 15, TreadUI::Ink,
+			EFontRole::SansBlack, FVector2D(ItemRewardCardW - 60.0f, 22.0f));
 		DrawText(Out, Geometry, Layer + 4, Item ? FString::Printf(TEXT("T%d"), Item->Tier) : FString(),
-			RefVec(X + 150, 131), 13, TreadUI::Ochre, EFontRole::MonoBold);
-		DrawText(Out, Geometry, Layer + 4, Item ? Item->EffectText : FString(), RefVec(X + 10, 153), 11,
-			TreadUI::InkA(0.75f), EFontRole::SansMedium, FVector2D(158.0f, 30.0f));
-		DrawText(Out, Geometry, Layer + 4, TEXT("领取 ›"), RefVec(X + 128, 181), 12, TreadUI::Red, EFontRole::SansBold);
+			RefVec(X + ItemRewardCardW - 10.0f, 132), 13, TreadUI::Ochre, EFontRole::MonoBold, FVector2D(2000.0f, 200.0f), EHudText::Right);
+		float Y = 156.0f;
+		if (Item)
+		{
+			for (const FString& Line : WrapCached(Item->EffectText, 13, EFontRole::SansMedium, ItemRewardCardW - 22.0f, 12, EHudText::Numbers))
+			{
+				DrawText(Out, Geometry, Layer + 4, Line, RefVec(X + 10, Y), 13, TreadUI::Ink, EFontRole::SansMedium,
+					FVector2D(ItemRewardCardW - 18.0f, 20.0f), EHudText::Numbers);
+				Y += 19.0f;
+			}
+		}
+		if (Item && Item->ProvidesPacts.Num() > 0)
+			DrawText(Out, Geometry, Layer + 4, FString::Printf(TEXT("盟约 %s"), *JoinOr(Item->ProvidesPacts, TEXT("、"), TEXT("—"))), RefVec(X + 10, 126 + CardH - 22), 12,
+				TreadUI::PlayerInk, EFontRole::SansBold, FVector2D(ItemRewardCardW - 70.0f, 18.0f));
+		DrawText(Out, Geometry, Layer + 4, TEXT("领取 ›"), RefVec(X + ItemRewardCardW - 10.0f, 126 + CardH - 22), 12, TreadUI::Red, EFontRole::SansBold,
+			FVector2D(2000.0f, 200.0f), EHudText::Right);
 	}
 }
 
@@ -1863,15 +2182,21 @@ void UTreadM1MatchWidget::DrawInventory(const FGeometry& Geometry, FSlateWindowE
 			: Hovered->RuntimeSupport == TEXT("partial") ? TEXT("部分生效") : Hovered->RuntimeSupport.IsEmpty() ? TEXT("仅盟约") : TEXT("暂未实现");
 		const FLinearColor SupportTone = Hovered->RuntimeSupport == TEXT("applied") ? TreadUI::PlayerInk
 			: Hovered->RuntimeSupport == TEXT("partial") ? TreadUI::Amber : TreadUI::InkA(0.55f);
-		DrawPaper(Out, Geometry, Layer + 20, RefVec(1252, 470), RefVec(652, 220), true);
-		DrawHeader(Out, Geometry, Layer + 22, RefVec(1252, 470), Ref(652), Hovered->DisplayName, FString());
-		DrawBlock(Out, Geometry, Layer + 23, RefVec(1790, 480), RefVec(100, 26), SupportTone);
-		DrawText(Out, Geometry, Layer + 24, Support, RefVec(1840, 483), 14, TreadUI::PaperL, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center);
-		float Y = 524;
-		for (const FString& Line : WrapText(Hovered->EffectText, 14, EFontRole::SansMedium, 612, 3, EHudText::Numbers)) { DrawText(Out, Geometry, Layer + 24, Line, RefVec(1270, Y), 14, TreadUI::Ink, EFontRole::SansMedium, FVector2D(620.0f, 22.0f), EHudText::Numbers); Y += 21; }
-		if (!Hovered->bElite && !Hovered->EliteEffectText.IsEmpty() && Hovered->EliteEffectText != Hovered->EffectText)
+		// document/251: the panel grows upwards with the text; nothing is cut any more.
+		const TArray<FString> EffectLines = WrapCached(Hovered->EffectText, 14, EFontRole::SansMedium, 612, 8, EHudText::Numbers);
+		const bool bEliteLine = !Hovered->bElite && !Hovered->EliteEffectText.IsEmpty() && Hovered->EliteEffectText != Hovered->EffectText;
+		const TArray<FString> EliteLines = bEliteLine ? WrapCached(TEXT("Ⅱ：") + Hovered->EliteEffectText, 14, EFontRole::SansBold, 612, 6, EHudText::Numbers) : TArray<FString>();
+		const float PanelH = FMath::Max(220.0f, 54.0f + (EffectLines.Num() + EliteLines.Num()) * 21.0f + 60.0f);
+		const float PanelY = 690.0f - PanelH;
+		DrawPaper(Out, Geometry, Layer + 20, RefVec(1252, PanelY), RefVec(652, PanelH), true);
+		DrawHeader(Out, Geometry, Layer + 22, RefVec(1252, PanelY), Ref(652), Hovered->DisplayName, FString());
+		DrawBlock(Out, Geometry, Layer + 23, RefVec(1790, PanelY + 10), RefVec(100, 26), SupportTone);
+		DrawText(Out, Geometry, Layer + 24, Support, RefVec(1840, PanelY + 13), 14, TreadUI::PaperL, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center);
+		float Y = PanelY + 54;
+		for (const FString& Line : EffectLines) { DrawText(Out, Geometry, Layer + 24, Line, RefVec(1270, Y), 14, TreadUI::Ink, EFontRole::SansMedium, FVector2D(620.0f, 22.0f), EHudText::Numbers); Y += 21; }
+		if (bEliteLine)
 		{
-			for (const FString& Line : WrapText(TEXT("Ⅱ：") + Hovered->EliteEffectText, 14, EFontRole::SansBold, 612, 2, EHudText::Numbers)) { DrawText(Out, Geometry, Layer + 24, Line, RefVec(1270, Y), 14, TreadUI::Ochre, EFontRole::SansBold, FVector2D(620.0f, 22.0f), EHudText::Numbers); Y += 21; }
+			for (const FString& Line : EliteLines) { DrawText(Out, Geometry, Layer + 24, Line, RefVec(1270, Y), 14, TreadUI::Ochre, EFontRole::SansBold, FVector2D(620.0f, 22.0f), EHudText::Numbers); Y += 21; }
 		}
 		DrawText(Out, Geometry, Layer + 24, FString::Printf(TEXT("盟约：%s"), *JoinOr(Hovered->ProvidesPacts, TEXT("、"), TEXT("—"))), RefVec(1270, Y + 4), 14, InkDim, EFontRole::SansMedium, FVector2D(620.0f, 22.0f));
 		if (Hovered->RuntimeSupport != TEXT("applied") && !Hovered->SupportNote.IsEmpty())
@@ -1942,6 +2267,8 @@ void UTreadM1MatchWidget::DrawSquadPanel(const FGeometry& Geometry, FSlateWindow
 		bSquadPanelCollapsed ? FString(TEXT("＋")) : FString(TEXT("－")), FString(), EHudButton::Secondary, SquadZoomButton, true, 14.0f);
 	if (bSquadPanelCollapsed) return;
 
+	TArray<FTreadM3UnitAnchor> SquadAnchors;
+	if (ATreadM3BoardPresenter* Presenter = FindBoardPresenter()) Presenter->GetAnchors(SquadAnchors);
 	for (int32 Index = 0; Index < Rows; ++Index)
 	{
 		const FTreadM1UnitInstance& Unit = Human->BoardUnits[Index];
@@ -1961,12 +2288,23 @@ void UTreadM1MatchWidget::DrawSquadPanel(const FGeometry& Geometry, FSlateWindow
 		const float SpFraction = Controller->GetUnitSpFraction(Human->PlayerId, Unit.UnitInstanceId);
 
 		DrawText(Out, Geometry, Layer + 3, FString::Printf(TEXT("%s  ★%d"), *Controller->GetCardDisplayName(Unit.CharacterId), Unit.UnitStar),
-			RefVec(BarX, RowY + 1.0f), 12, TreadUI::Ink, EFontRole::SansBlack, FVector2D(BarW, 16.0f));
+			RefVec(BarX, RowY + 1.0f), 12, TreadUI::Ink, EFontRole::SansBlack, FVector2D(BarW - 118.0f, 16.0f));
+		// document/251: the health number on the bar (current / max), the replayed value while the 3D battle runs.
+		int32 HealthNow = 0, HealthMax = 0;
+		{
+			const FTreadM3UnitAnchor* Anchor = SquadAnchors.FindByPredicate([&Unit](const FTreadM3UnitAnchor& A) { return A.UnitInstanceId == Unit.UnitInstanceId; });
+			GetShownUnitHealth(Human->PlayerId, Unit.UnitInstanceId, HealthNow, HealthMax, Anchor);
+			if (HealthMax > 0) HpFraction = FMath::Clamp(static_cast<float>(HealthNow) / HealthMax, 0.0f, 1.0f);
+		}
 
 		// health: player blue
 		TreadUI::Quad(Out, Geometry, Layer + 3, FVector2f(RefVec(BarX, RowY + 20.0f)), FVector2f(RefVec(BarW, 9.0f)), TreadUI::Ink2);
 		TreadUI::Quad(Out, Geometry, Layer + 4, FVector2f(RefVec(BarX, RowY + 20.0f)),
 			FVector2f(RefVec(BarW * FMath::Clamp(HpFraction, 0.0f, 1.0f), 9.0f)), TreadUI::PlayerInk);
+		if (HealthMax > 0)
+			// On the name line, left of the 技力 readout (the ammo text owns the right end of the bar).
+			DrawText(Out, Geometry, Layer + 5, FString::Printf(TEXT("%d/%d"), HealthNow, HealthMax), RefVec(BarX + BarW - 68.0f, RowY + 1.0f), 11, TreadUI::PlayerInk,
+				EFontRole::MonoBold, FVector2D(2000.0f, 200.0f), EHudText::Right);
 
 		// 技力: green, drawn under the health bar so it reads as a second track
 		TreadUI::Quad(Out, Geometry, Layer + 3, FVector2f(RefVec(BarX, RowY + 33.0f)), FVector2f(RefVec(BarW, 7.0f)), TreadUI::Ink2);
@@ -2309,9 +2647,15 @@ void UTreadM1MatchWidget::DrawPacts(const FGeometry& Geometry, FSlateWindowEleme
 			bPactPanelCollapsed ? FString(TEXT("＋")) : FString(TEXT("－")), FString(), EHudButton::Secondary, PactZoomButton, true, 14.0f);
 		if (bPactPanelCollapsed) return;
 	}
-	DrawText(Out, Geometry, Layer + 4, bCompact ? TEXT("战斗快照") : TEXT("人数档位 / 层数"), RefVec(Origin.X + Size.X - 20, Origin.Y + 13), 13, TreadUI::PaperLA(0.75f), EFontRole::Mono, FVector2D(2000.0f, 200.0f), EHudText::Right);
+	// The compact label stops left of the zoom button, otherwise the button reads as part of the text.
+	DrawText(Out, Geometry, Layer + 4, bCompact ? TEXT("战斗快照") : TEXT("人数档位 / 层数"), RefVec(Origin.X + Size.X - (bCompact ? 40 : 20), Origin.Y + 13), 13, TreadUI::PaperLA(0.75f), EFontRole::Mono, FVector2D(2000.0f, 200.0f), EHudText::Right);
+	// document/251: the beginner guide on the ink bar; every row opens its own detail.
+	DrawButton(Out, Geometry, Layer + 4, RefVec(Origin.X + (bCompact ? 222 : 186), Origin.Y + 8), RefVec(112, 30), TEXT("新手说明"), FString(),
+		EHudButton::Primary, PactGuideButton, true, 14.0f);
 	// The summary line must fit the 24 px slot between the ink bar and the first row, so it uses a smaller face.
-	DrawText(Out, Geometry, Layer + 4, FString::Printf(TEXT("已激活 %d  ·  层数合计 %d  ·  待结算特质资金 ¤%d"), ActiveCount, TotalStacks, P.PendingTraitIncome),
+	const int32 ActiveLayers = Controller->GetTotalPactLayers(P.PlayerId);
+	DrawText(Out, Geometry, Layer + 4, FString::Printf(TEXT("已激活 %d · 层 %d · 隐秘关 %d/%d · 特质 ¤%d"), ActiveCount, TotalStacks,
+		ActiveLayers, Controller->GetHiddenUnlockLayers(), P.PendingTraitIncome),
 		RefVec(Origin.X + 18, Origin.Y + 49), 13, InkDim, EFontRole::Mono, FVector2D(Size.X - 30.0f, 22.0f), EHudText::Numbers);
 	if (bCompact)
 	{
@@ -2333,7 +2677,7 @@ void UTreadM1MatchWidget::DrawPacts(const FGeometry& Geometry, FSlateWindowEleme
 	float Y = Origin.Y + (bCompact ? 96 : 70);
 	if (Rows.Num() == 0)
 	{
-		DrawText(Out, Geometry, Layer + 4, TEXT("尚无盟约成员：上阵单位后显示人数与层数"), RefVec(Origin.X + 18, Y + 8), 15, InkDim, EFontRole::SansMedium, FVector2D(Size.X - 30.0f, 24.0f));
+		DrawText(Out, Geometry, Layer + 4, TEXT("尚无盟约成员：上阵单位后显示人数与层数（点「新手说明」了解盟约）"), RefVec(Origin.X + 18, Y + 8), 15, InkDim, EFontRole::SansMedium, FVector2D(Size.X - 30.0f, 24.0f));
 	}
 	for (int32 Index = 0; Index < Rows.Num() && Index < MaxRows; ++Index, Y += RowHeight)
 	{
@@ -2347,6 +2691,8 @@ void UTreadM1MatchWidget::DrawPacts(const FGeometry& Geometry, FSlateWindowEleme
 		if (Pact.bActive) DrawBlock(Out, Geometry, Layer + 2, RefVec(Origin.X + 12, Y), RefVec(Size.X - 24, RowHeight - 4), RowColor, 2.0f, TreadUI::Ink);
 		else DrawInset(Out, Geometry, Layer + 2, RefVec(Origin.X + 12, Y), RefVec(Size.X - 24, RowHeight - 4), RowColor);
 		if (Pact.bActive) DrawDivider(Out, Geometry, Layer + 3, RefVec(Origin.X + 14, Y + 2), RefVec(4, RowHeight - 8), Tone);
+		const bool bRowHover = (PactRowButtons.IsValidIndex(Index) && PactRowButtons[Index]->IsHovered()) || Pact.PactId == DetailPactId;
+		if (bRowHover) DrawFrame(Out, Geometry, Layer + 4, RefVec(Origin.X + 12, Y), RefVec(Size.X - 24, RowHeight - 4), TreadUI::Red, 2.0f);
 		DrawText(Out, Geometry, Layer + 5, Pact.PactId, RefVec(Origin.X + 26, Y + 6), 17, Pact.bActive ? TreadUI::Ink : InkDim, EFontRole::SansBlack, FVector2D(102.0f, 26.0f));
 		DrawBlock(Out, Geometry, Layer + 3, RefVec(Origin.X + 130, Y + 9), RefVec(38, 18), TreadUI::WithAlpha(Tone, Pact.bActive ? 1.0f : 0.55f));
 		DrawText(Out, Geometry, Layer + 5, bCore ? TEXT("核心") : TEXT("加盟"), RefVec(Origin.X + 149, Y + 9), 12, TreadUI::PaperL, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center);
@@ -2361,8 +2707,8 @@ void UTreadM1MatchWidget::DrawPacts(const FGeometry& Geometry, FSlateWindowEleme
 		FString CountText = FString::Printf(TEXT("%d 人"), Pact.Count);
 		if (Pact.HarmonyBonus > 0) CountText += FString::Printf(TEXT(" (调和+%d)"), Pact.HarmonyBonus);
 		if (Pact.BenchCount > 0) CountText += FString::Printf(TEXT(" 备战+%d"), Pact.BenchCount);
-		DrawText(Out, Geometry, Layer + 5, CountText, RefVec(Origin.X + 248, Y + 9), 14, TreadUI::Ink, EFontRole::SansMedium, FVector2D(150.0f, 24.0f), EHudText::Numbers);
-		DrawText(Out, Geometry, Layer + 5, FString::Printf(TEXT("层 %d"), Pact.Stacks), RefVec(Origin.X + Size.X - 110, Y + 6), 17, Pact.Stacks > 0 ? TreadUI::Ink : InkDim, EFontRole::SansBlack, FVector2D(60.0f, 26.0f), EHudText::Numbers);
+		DrawText(Out, Geometry, Layer + 5, CountText, RefVec(Origin.X + 248, Y + 9), 14, TreadUI::Ink, EFontRole::SansMedium, FVector2D(108.0f, 24.0f), EHudText::Numbers);
+		DrawText(Out, Geometry, Layer + 5, FString::Printf(TEXT("层 %d"), Pact.Stacks), RefVec(Origin.X + Size.X - 122, Y + 6), 17, Pact.Stacks > 0 ? TreadUI::Ink : InkDim, EFontRole::SansBlack, FVector2D(74.0f, 26.0f), EHudText::Numbers);
 		if (bRecent && Pact.LastStackDelta > 0)
 		{
 			DrawText(Out, Geometry, Layer + 5, FString::Printf(TEXT("+%d"), Pact.LastStackDelta), RefVec(Origin.X + Size.X - 48, Y + 8), 14, TreadUI::PlayerInk, EFontRole::SansBlack, FVector2D(36.0f, 24.0f), EHudText::Numbers);
@@ -2415,7 +2761,676 @@ ATreadM3BoardPresenter* UTreadM1MatchWidget::FindBoardPresenter() const
 	if (!bPresenterSearched && GetWorld())
 	{
 		bPresenterSearched = true;
-		for (TActorIterator<ATreadM3BoardPresenter> It(GetWorld()); It; ++It) { BoardPresenter = *It; break; }
+		TActorIterator<ATreadM3BoardPresenter> It(GetWorld());
+		if (It) BoardPresenter = *It;
 	}
 	return BoardPresenter.Get();
+}
+
+// ===================================================================================================================
+// document/251: playtest feedback - unit detail, pact detail + beginner guide, merge reward, row bands, HP numbers.
+// ===================================================================================================================
+
+TArray<FString> UTreadM1MatchWidget::WrapCached(const FString& Value, float FontSize, EFontRole Role, float MaxWidth, int32 MaxLines, EHudText Flags) const
+{
+	if (!FMath::IsNearlyEqual(WrapCacheScale, LayoutScale * GPaintFontScale) || WrapCache.Num() > 512)
+	{
+		WrapCache.Reset();
+		WrapCacheScale = LayoutScale * GPaintFontScale;
+	}
+	const FString Key = FString::Printf(TEXT("%.1f|%d|%.0f|%d|%d|%s"), FontSize, static_cast<int32>(Role), MaxWidth, MaxLines, static_cast<int32>(Flags), *Value);
+	if (const TArray<FString>* Found = WrapCache.Find(Key)) return *Found;
+	return WrapCache.Add(Key, WrapText(Value, FontSize, Role, MaxWidth, MaxLines, Flags));
+}
+
+TArray<FString> UTreadM1MatchWidget::PactRowIds(const FTreadM1PlayerState& P, bool bCompact) const
+{
+	// Same filter and order as DrawPacts, so the hit boxes line up with the drawn rows.
+	TArray<const FTreadM2PactProgress*> Rows;
+	for (const FTreadM2PactProgress& Pact : P.Pacts)
+	{
+		if ((Pact.Count > 0 || Pact.Stacks > 0) && (!bCompact || Pact.bActive || Pact.Stacks > 0)) Rows.Add(&Pact);
+	}
+	Rows.StableSort([](const FTreadM2PactProgress& A, const FTreadM2PactProgress& B)
+	{
+		if (A.ActiveTier != B.ActiveTier) return A.ActiveTier > B.ActiveTier;
+		if (A.Count != B.Count) return A.Count > B.Count;
+		return A.Stacks > B.Stacks;
+	});
+	TArray<FString> Ids;
+	for (const FTreadM2PactProgress* Row : Rows) Ids.Add(Row->PactId);
+	return Ids;
+}
+
+bool UTreadM1MatchWidget::IsPactPanelCompact() const
+{
+	return Controller.IsValid() && Controller->GetPhase() == ETreadM1Phase::Battle;
+}
+
+const TArray<FTreadM1UnitInstance>* UTreadM1MatchWidget::OpponentBoardUnits() const
+{
+	if (!Controller.IsValid()) return nullptr;
+	const FTreadM1PlayerState* Human = GetHumanPlayer();
+	if (!Human) return nullptr;
+	FString OpponentId = TEXT("P1");
+	for (const FTreadM1BattlePairing& Pair : Controller->MatchState.LastBattleResult.Pairings)
+	{
+		if (Pair.PlayerId == Human->PlayerId) OpponentId = Pair.OpponentId;
+		else if (Pair.OpponentId == Human->PlayerId) OpponentId = Pair.PlayerId;
+	}
+	if (const FTreadM1PlayerState* Opponent = Controller->MatchState.Players.FindByPredicate([&OpponentId](const FTreadM1PlayerState& P) { return P.PlayerId == OpponentId; }))
+		return &Opponent->BoardUnits;
+	if (Controller->MatchState.ScriptedOpponentUnits.Num() > 0) return &Controller->MatchState.ScriptedOpponentUnits;
+	return nullptr;
+}
+
+const FTreadM1UnitInstance* UTreadM1MatchWidget::FindAnyBoardUnit(const FString& UnitInstanceId, FString* OutOwnerId) const
+{
+	if (!Controller.IsValid() || UnitInstanceId.IsEmpty()) return nullptr;
+	for (const FTreadM1PlayerState& Player : Controller->MatchState.Players)
+	{
+		for (const TArray<FTreadM1UnitInstance>* Units : {&Player.BoardUnits, &Player.BenchUnits})
+		{
+			for (const FTreadM1UnitInstance& Unit : *Units)
+			{
+				if (Unit.UnitInstanceId != UnitInstanceId) continue;
+				if (OutOwnerId) *OutOwnerId = Player.PlayerId;
+				return &Unit;
+			}
+		}
+	}
+	for (const FTreadM1UnitInstance& Unit : Controller->MatchState.ScriptedOpponentUnits)
+	{
+		if (Unit.UnitInstanceId != UnitInstanceId) continue;
+		if (OutOwnerId) *OutOwnerId = Controller->GetScriptedState().PlayerId;
+		return &Unit;
+	}
+	return nullptr;
+}
+
+FVector2D UTreadM1MatchWidget::AbsoluteToDesign(const FVector2D& AbsolutePointer) const
+{
+	const FGeometry& Geometry = GetCachedGeometry();
+	return Geometry.AbsoluteToLocal(AbsolutePointer) / FMath::Max(LayoutScale, KINDA_SMALL_NUMBER);
+}
+
+bool UTreadM1MatchWidget::PickBoardUnitAt(const FVector2D& AbsolutePointer, FString& OutUnitId, FString& OutOwnerId) const
+{
+	OutUnitId.Empty();
+	OutOwnerId.Empty();
+	if (!Controller.IsValid()) return false;
+	const FVector2D Pointer = AbsoluteToDesign(AbsolutePointer);
+	if (ATreadM3BoardPresenter* Presenter = FindBoardPresenter())
+	{
+		// 3D: the body is the screen segment from the feet to the head; take the closest one within a body width.
+		APlayerController* PC = GetOwningPlayer();
+		if (!PC) return false;
+		const FGeometry& Geometry = GetCachedGeometry();
+		TArray<FTreadM3UnitAnchor> Anchors;
+		Presenter->GetAnchors(Anchors);
+		float Best = TNumericLimits<float>::Max();
+		for (const FTreadM3UnitAnchor& A : Anchors)
+		{
+			if (A.bDead) continue;
+			FVector2D HeadScreen, FootScreen;
+			if (!UGameplayStatics::ProjectWorldToScreen(PC, A.HeadWorld, HeadScreen, true)) continue;
+			if (!UGameplayStatics::ProjectWorldToScreen(PC, A.FootWorld, FootScreen, true)) continue;
+			const FVector2D Head = ScreenToDesign(Geometry, HeadScreen);
+			const FVector2D Foot = ScreenToDesign(Geometry, FootScreen);
+			const float Height = FMath::Max(1.0f, static_cast<float>(FVector2D::Distance(Head, Foot)));
+			const FVector2D Closest = FMath::ClosestPointOnSegment2D(Pointer, Foot, Head);
+			const float Distance = static_cast<float>(FVector2D::Distance(Pointer, Closest));
+			// A giant is roughly a quarter as wide as it is tall; never less than 28 px so small far units stay clickable.
+			const float Reach = FMath::Max(28.0f, Height * 0.22f);
+			if (Distance > Reach || Distance >= Best) continue;
+			FString OwnerId;
+			if (!FindAnyBoardUnit(A.UnitInstanceId, &OwnerId)) continue;
+			Best = Distance;
+			OutUnitId = A.UnitInstanceId;
+			OutOwnerId = OwnerId;
+		}
+		return !OutUnitId.IsEmpty();
+	}
+	// 2D graybox: the 88 px grid at (535, 216); enemy units stand on rows 0-3.
+	const int32 X = FMath::FloorToInt((Pointer.X - 535.0) / 88.0);
+	const int32 Y = FMath::FloorToInt((Pointer.Y - 216.0) / 88.0);
+	if (X < 0 || X > 7 || Y < 0 || Y > 7) return false;
+	const FTreadM1PlayerState* Human = GetHumanPlayer();
+	if (Human && Y >= 4)
+	{
+		for (const FTreadM1UnitInstance& Unit : Human->BoardUnits)
+		{
+			if (Unit.BoardCell == FIntPoint(X, Y)) { OutUnitId = Unit.UnitInstanceId; OutOwnerId = Human->PlayerId; return true; }
+		}
+	}
+	if (const TArray<FTreadM1UnitInstance>* Enemy = OpponentBoardUnits())
+	{
+		for (const FTreadM1UnitInstance& Unit : *Enemy)
+		{
+			if (FIntPoint(Unit.BoardCell.X, FMath::Clamp(Unit.BoardCell.Y, 0, 3)) != FIntPoint(X, Y)) continue;
+			OutUnitId = Unit.UnitInstanceId;
+			FindAnyBoardUnit(Unit.UnitInstanceId, &OutOwnerId);
+			return true;
+		}
+	}
+	return false;
+}
+
+void UTreadM1MatchWidget::GetShownUnitHealth(const FString& OwnerId, const FString& UnitInstanceId, int32& OutHealth, int32& OutMax,
+	const FTreadM3UnitAnchor* Anchor) const
+{
+	OutHealth = 0;
+	OutMax = 0;
+	if (!Controller.IsValid()) return;
+	OutMax = Controller->GetUnitMaxHealth(OwnerId, UnitInstanceId);
+	if (Controller->GetPhase() == ETreadM1Phase::Preparation)
+	{
+		// Before the fight every unit stands at full health.
+		OutHealth = OutMax;
+		return;
+	}
+	if (Anchor && Controller->MatchState.bBattleAwaitingPresentation)
+	{
+		// The 3D replay runs behind the resolver: show what the replay has reached, not the final result.
+		if (Anchor->HealthMax > 0) { OutMax = FMath::Max(OutMax, Anchor->HealthMax); OutHealth = FMath::Clamp(Anchor->Health, 0, OutMax); }
+		else OutHealth = OutMax;
+		if (Anchor->bDead) OutHealth = 0;
+		return;
+	}
+	const int32 Now = Controller->GetUnitBattleHealth(UnitInstanceId);
+	OutHealth = Now >= 0 ? FMath::Max(0, Now) : OutMax;
+	OutMax = FMath::Max(OutMax, OutHealth);
+}
+
+int32 UTreadM1MatchWidget::FrontRowOf(const TArray<FTreadM1UnitInstance>& Units, bool bEnemySide) const
+{
+	// The row nearest the centre line that holds a unit; the default when the side is empty.
+	int32 Front = bEnemySide ? 3 : 4;
+	int32 BestDepth = 99;
+	for (const FTreadM1UnitInstance& Unit : Units)
+	{
+		const int32 Y = bEnemySide ? FMath::Clamp(Unit.BoardCell.Y, 0, 3) : Unit.BoardCell.Y;
+		if (Y < 0 || Y > 7) continue;
+		const int32 Depth = Y >= 4 ? Y - 4 : 3 - Y;
+		if (Depth < BestDepth) { BestDepth = Depth; Front = Y; }
+	}
+	return Front;
+}
+
+float UTreadM1MatchWidget::ItemRewardCardHeight() const
+{
+	// Name line + the wrapped 13 pt effect text of the longest offered item (up to twelve lines) + the claim line.
+	const FTreadM1PlayerState* P = GetHumanPlayer();
+	int32 MaxLines = 2;
+	if (P && Controller.IsValid())
+	{
+		for (int32 Index = 0; Index < P->RewardOffer.Num() && Index < 3; ++Index)
+		{
+			if (const FTreadM2Item* Item = Controller->FindItemData(P->RewardOffer[Index]))
+				MaxLines = FMath::Max(MaxLines, WrapCached(Item->EffectText, 13, EFontRole::SansMedium, ItemRewardCardW - 22.0f, 12, EHudText::Numbers).Num());
+		}
+	}
+	return 30.0f + MaxLines * 19.0f + 26.0f;
+}
+
+float UTreadM1MatchWidget::ItemRewardStripBottom() const
+{
+	const FTreadM1PlayerState* P = GetHumanPlayer();
+	if (!P || P->RewardOffer.Num() == 0 || P->bRewardClaimed) return 94.0f;
+	return 126.0f + ItemRewardCardHeight() + 8.0f;
+}
+
+bool UTreadM1MatchWidget::IsUnitRewardStripOpen() const
+{
+	const FTreadM1PlayerState* P = GetHumanPlayer();
+	return P && !bUnitRewardDeferred && P->UnitRewardOffer.Num() > 0 && Controller.IsValid() && Controller->GetPhase() == ETreadM1Phase::Preparation;
+}
+
+float UTreadM1MatchWidget::UnitRewardStripTop() const
+{
+	return ItemRewardStripBottom() + 6.0f;
+}
+
+void UTreadM1MatchWidget::DetailPanelRect(FVector2D& OutPos, FVector2D& OutSize) const
+{
+	OutPos = FVector2D::ZeroVector;
+	OutSize = FVector2D::ZeroVector;
+	// Right of the pact panel, over the left part of the board; the shop column (x 1592+) stays free.
+	if (!DetailPactId.IsEmpty())
+	{
+		OutPos = FVector2D(532, 196);
+		OutSize = FVector2D(580, DetailPactId == TEXT("__guide__") ? 716 : 620);
+	}
+	else if (!DetailUnitId.IsEmpty())
+	{
+		OutPos = FVector2D(532, 196);
+		OutSize = FVector2D(580, 716);
+	}
+}
+
+namespace
+{
+	/** Writes wrapped lines top-down and stops at the panel bottom; returns false once the space is used up. */
+	struct FHudColumn
+	{
+		float X = 0.0f;
+		float Y = 0.0f;
+		float Width = 0.0f;
+		float Bottom = 0.0f;
+	};
+}
+
+void UTreadM1MatchWidget::DrawUnitDetail(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const
+{
+	if (!Controller.IsValid()) return;
+	FString OwnerId = DetailUnitOwnerId;
+	const FTreadM1UnitInstance* Unit = FindAnyBoardUnit(DetailUnitId, &OwnerId);
+	if (!Unit) return;
+	const FTreadM2Card* Card = Controller->FindCardData(Unit->CharacterId);
+	const FTreadM1PlayerState* Human = GetHumanPlayer();
+	const bool bEnemy = !Human || OwnerId != Human->PlayerId;
+	const FLinearColor Side = bEnemy ? TreadUI::Red : TreadUI::PlayerInk;
+	const FLinearColor InkDim = TreadUI::InkA(0.7f);
+	FVector2D Pos, Size;
+	DetailPanelRect(Pos, Size);
+	DrawPaper(Out, Geometry, Layer, RefVec(Pos.X, Pos.Y), RefVec(Size.X, Size.Y), true);
+	DrawHeader(Out, Geometry, Layer + 2, RefVec(Pos.X, Pos.Y), Ref(Size.X), Card ? Card->ReferenceOperatorName : Unit->CharacterId,
+		bEnemy ? TEXT("ВРАГ") : TEXT("ДОСЬЕ"));
+	DrawButton(Out, Geometry, Layer + 4, RefVec(Pos.X + Size.X - 96, Pos.Y + 8), RefVec(84, 30), TEXT("关闭"), FString(),
+		EHudButton::Primary, UnitDetailCloseButton, true, 15.0f);
+	DrawBlock(Out, Geometry, Layer + 2, RefVec(Pos.X + 3, Pos.Y + 46), RefVec(6, Size.Y - 49), Side);
+
+	// Portrait column: the avatar framed in the side colour.
+	const FVector2D AvatarPos(Pos.X + 22, Pos.Y + 62);
+	if (!DrawCharacterImage(Out, Geometry, Layer + 3, Unit->CharacterId, RefVec(AvatarPos.X, AvatarPos.Y), RefVec(124, 124), ECharacterImage::Avatar))
+		DrawBlock(Out, Geometry, Layer + 3, RefVec(AvatarPos.X, AvatarPos.Y), RefVec(124, 124), HudTierColor(Unit->OperatorTier));
+	DrawFrame(Out, Geometry, Layer + 4, RefVec(AvatarPos.X, AvatarPos.Y), RefVec(124, 124), Side, 3.0f);
+
+	// Identity column.
+	const float X = Pos.X + 162;
+	const float W = Size.X - 182;
+	float Y = Pos.Y + 60;
+	FString OwnerName = bEnemy ? FString(TEXT("敌方")) : FString(TEXT("我方"));
+	if (const FTreadM1PlayerState* Owner = Controller->MatchState.Players.FindByPredicate([&OwnerId](const FTreadM1PlayerState& P) { return P.PlayerId == OwnerId; }))
+		OwnerName += TEXT(" · ") + Owner->DisplayName;
+	else if (!Controller->MatchState.ScriptedOpponentName.IsEmpty())
+		OwnerName += TEXT(" · ") + Controller->MatchState.ScriptedOpponentName;
+	DrawText(Out, Geometry, Layer + 4, OwnerName, RefVec(X, Y), 15, Side, EFontRole::SansBlack, FVector2D(W, 24.0f));
+	Y += 26;
+	DrawRuns(Out, Geometry, Layer + 4, LayoutScale, RefVec(X, Y), {
+		{ Unit->OperatorTier, EFontRole::Stencil, HudTierColor(Unit->OperatorTier), 22.0f },
+		{ FString::Printf(TEXT("  %s"), *FString::ChrN(FMath::Clamp(Unit->UnitStar, 1, 3), TEXT('★'))), EFontRole::SansBlack, TreadUI::Ochre, 18.0f },
+		{ FString::Printf(TEXT("  ¤%d"), Unit->Cost), EFontRole::MonoBold, TreadUI::Ochre, 15.0f } }, 0.0f, false);
+	Y += 32;
+	// Front / back row: the occupied row nearest the centre line is the front; attackers reach the back row only after it falls.
+	const bool bOnBoard = Unit->BoardCell.X >= 0 && Unit->BoardCell.Y >= 0 && Unit->BoardCell.Y <= 7;
+	FString RowText = TEXT("备战席 · 未上场");
+	FLinearColor RowTone = InkDim;
+	if (bOnBoard)
+	{
+		const TArray<FTreadM1UnitInstance>* SideUnits = nullptr;
+		if (const FTreadM1PlayerState* Owner = Controller->MatchState.Players.FindByPredicate([&OwnerId](const FTreadM1PlayerState& P) { return P.PlayerId == OwnerId; }))
+			SideUnits = &Owner->BoardUnits;
+		else SideUnits = &Controller->MatchState.ScriptedOpponentUnits;
+		const int32 CellY = bEnemy ? FMath::Clamp(Unit->BoardCell.Y, 0, 3) : Unit->BoardCell.Y;
+		const int32 FrontY = FrontRowOf(*SideUnits, bEnemy);
+		const int32 RowNumber = (CellY >= 4 ? CellY - 4 : 3 - CellY) + 1;
+		const bool bFront = CellY == FrontY;
+		RowText = bFront ? FString::Printf(TEXT("前排（第 %d 排）· 优先承受攻击"), RowNumber)
+			: FString::Printf(TEXT("后排（第 %d 排）· 前排倒下后才会被攻击"), RowNumber);
+		RowTone = bFront ? TreadUI::Amber : TreadUI::Ink;
+	}
+	DrawText(Out, Geometry, Layer + 4, RowText, RefVec(X, Y), 15, RowTone, EFontRole::SansBold, FVector2D(W, 24.0f), EHudText::Numbers);
+	Y += 28;
+	int32 Health = 0, MaxHealth = 0;
+	GetShownUnitHealth(OwnerId, Unit->UnitInstanceId, Health, MaxHealth);
+	DrawText(Out, Geometry, Layer + 4, FString::Printf(TEXT("战斗生命 %d / %d"), Health, MaxHealth), RefVec(X, Y), 16, Side, EFontRole::SansBlack,
+		FVector2D(W, 26.0f), EHudText::Numbers);
+	Y += 26;
+	const float Fraction = MaxHealth > 0 ? FMath::Clamp(static_cast<float>(Health) / MaxHealth, 0.0f, 1.0f) : 1.0f;
+	TreadUI::Quad(Out, Geometry, Layer + 4, FVector2f(RefVec(X, Y)), FVector2f(RefVec(W, 14)), TreadUI::Ink2);
+	TreadUI::Quad(Out, Geometry, Layer + 5, FVector2f(RefVec(X, Y)), FVector2f(RefVec(W * Fraction, 14)), Side);
+	Y = Pos.Y + 206;
+
+	FHudColumn Col;
+	Col.X = Pos.X + 22;
+	Col.Y = Y;
+	Col.Width = Size.X - 44;
+	Col.Bottom = Pos.Y + Size.Y - 34;
+	const auto Para = [&](const FString& Text, float Pt, const FLinearColor& Color, EFontRole Role, int32 MaxLines, float LineH)
+	{
+		for (const FString& Line : WrapCached(Text, Pt, Role, Col.Width, MaxLines, EHudText::Numbers))
+		{
+			if (Col.Y + LineH > Col.Bottom) return;
+			DrawText(Out, Geometry, Layer + 4, Line, RefVec(Col.X, Col.Y), Pt, Color, Role, FVector2D(Col.Width + 4.0f, LineH + 4.0f), EHudText::Numbers);
+			Col.Y += LineH;
+		}
+	};
+	const auto Section = [&](const FString& Title)
+	{
+		if (Col.Y + 30 > Col.Bottom) return;
+		DrawDivider(Out, Geometry, Layer + 3, RefVec(Col.X, Col.Y + 2), RefVec(Col.Width, 1), TreadUI::InkA(0.3f));
+		Col.Y += 8;
+		DrawText(Out, Geometry, Layer + 4, Title, RefVec(Col.X, Col.Y), 16, TreadUI::PlayerInk, EFontRole::SansBlack, FVector2D(Col.Width, 24.0f), EHudText::Numbers);
+		Col.Y += 26;
+	};
+	if (Card)
+	{
+		const FTreadM4OperatorStats& Stats = Unit->UnitStar >= 2 ? Card->EliteStats : Card->Stats;
+		Para(FString::Printf(TEXT("%s · %s · %s · 技能 %s"), *Card->Profession, *Card->SubProfession,
+			Card->AttackKind == TEXT("ranged") ? TEXT("远程") : TEXT("近战"), *Card->SkillName), 14, InkDim, EFontRole::SansMedium, 1, 21);
+		Para(FString::Printf(TEXT("面板%s：攻击 %d · 防御 %d · 法抗 %d · 阻挡 %d"), Unit->UnitStar >= 2 ? TEXT("（精英）") : TEXT(""),
+			Stats.Atk, Stats.Def, Stats.Res, Stats.BlockCnt), 14, InkDim, EFontRole::SansMedium, 1, 21);
+		Para(FString::Printf(TEXT("盟约：%s    加盟约：%s"), *JoinOr(Card->CorePacts, TEXT("、"), TEXT("—")), *JoinOr(Card->AdjunctPacts, TEXT("、"), TEXT("—"))),
+			15, TreadUI::Ink, EFontRole::SansBold, 2, 22);
+	}
+	Section(FString::Printf(TEXT("装备 %d / 3"), Unit->EquipmentIds.Num()));
+	if (Unit->EquipmentIds.Num() == 0)
+	{
+		Para(bEnemy ? FString(TEXT("无装备")) : FString(TEXT("未装备：准备期点选装备库存，再点击此干员（棋盘或备战席）即可装备")),
+			14, InkDim, EFontRole::SansMedium, 2, 21);
+	}
+	for (const FString& ItemId : Unit->EquipmentIds)
+	{
+		const FTreadM2Item* Item = Controller->FindItemData(ItemId);
+		if (!Item) { Para(ItemId, 15, TreadUI::Ink, EFontRole::SansBlack, 1, 22); continue; }
+		Para(FString::Printf(TEXT("◆ %s  T%d%s"), *Item->DisplayName, Item->Tier, Item->bElite ? TEXT(" · 精炼") : TEXT("")), 15, TreadUI::Ink, EFontRole::SansBlack, 1, 22);
+		Para(Item->EffectText, 14, TreadUI::Ink, EFontRole::SansMedium, 5, 20);
+		if (Item->ProvidesPacts.Num() > 0)
+			Para(FString::Printf(TEXT("提供盟约：%s"), *JoinOr(Item->ProvidesPacts, TEXT("、"), TEXT("—"))), 13, InkDim, EFontRole::SansMedium, 1, 19);
+		Col.Y += 4;
+	}
+	if (Card && Card->Traits.Num() > 0)
+	{
+		Section(TEXT("特质"));
+		for (const FTreadM2Trait& Trait : Card->Traits)
+		{
+			Para(Unit->UnitStar >= 2 && !Trait.EliteDisplayText.IsEmpty() ? Trait.EliteDisplayText : Trait.DisplayText, 14, TreadUI::Ink, EFontRole::SansMedium, 4, 20);
+			Col.Y += 2;
+		}
+	}
+	DrawText(Out, Geometry, Layer + 4, TEXT("点击空地或「关闭」收起 · 点击其他干员切换"), RefVec(Pos.X + 22, Pos.Y + Size.Y - 28), 12, InkDim,
+		EFontRole::Mono, FVector2D(Size.X - 44, 20.0f));
+}
+
+void UTreadM1MatchWidget::DrawPactDetail(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const
+{
+	if (!Controller.IsValid()) return;
+	const FLinearColor InkDim = TreadUI::InkA(0.7f);
+	FVector2D Pos, Size;
+	DetailPanelRect(Pos, Size);
+	const bool bGuide = DetailPactId == TEXT("__guide__");
+	const FTreadM2PactDef* Def = bGuide ? nullptr : Controller->FindPactData(DetailPactId);
+	if (!bGuide && !Def) return;
+	const bool bCore = Def && Def->Kind == TEXT("Core");
+	const FLinearColor Tone = bGuide ? TreadUI::Red : bCore ? TreadUI::Ochre : TreadUI::PlayerInk;
+	DrawPaper(Out, Geometry, Layer, RefVec(Pos.X, Pos.Y), RefVec(Size.X, Size.Y), true);
+	DrawHeader(Out, Geometry, Layer + 2, RefVec(Pos.X, Pos.Y), Ref(Size.X), bGuide ? FString(TEXT("新手说明 · 盟约与站位")) : DetailPactId, TEXT("СОЮЗ"));
+	DrawButton(Out, Geometry, Layer + 4, RefVec(Pos.X + Size.X - 96, Pos.Y + 8), RefVec(84, 30), TEXT("关闭"), FString(),
+		EHudButton::Primary, PactDetailCloseButton, true, 15.0f);
+	DrawBlock(Out, Geometry, Layer + 2, RefVec(Pos.X + 3, Pos.Y + 46), RefVec(6, Size.Y - 49), Tone);
+
+	FHudColumn Col;
+	Col.X = Pos.X + 24;
+	Col.Y = Pos.Y + 60;
+	Col.Width = Size.X - 48;
+	Col.Bottom = Pos.Y + Size.Y - 34;
+	const auto Para = [&](const FString& Text, float Pt, const FLinearColor& Color, EFontRole Role, int32 MaxLines, float LineH, float Indent = 0.0f)
+	{
+		for (const FString& Line : WrapCached(Text, Pt, Role, Col.Width - Indent, MaxLines, EHudText::Numbers))
+		{
+			if (Col.Y + LineH > Col.Bottom) return;
+			DrawText(Out, Geometry, Layer + 5, Line, RefVec(Col.X + Indent, Col.Y), Pt, Color, Role, FVector2D(Col.Width - Indent + 4.0f, LineH + 4.0f), EHudText::Numbers);
+			Col.Y += LineH;
+		}
+	};
+	const auto Section = [&](const FString& Title)
+	{
+		if (Col.Y + 30 > Col.Bottom) return;
+		Col.Y += 4;
+		DrawDivider(Out, Geometry, Layer + 3, RefVec(Col.X, Col.Y), RefVec(Col.Width, 1), TreadUI::InkA(0.3f));
+		Col.Y += 6;
+		DrawText(Out, Geometry, Layer + 5, Title, RefVec(Col.X, Col.Y), 16, Tone, EFontRole::SansBlack, FVector2D(Col.Width, 24.0f), EHudText::Numbers);
+		Col.Y += 26;
+	};
+
+	if (bGuide)
+	{
+		const int32 Unlock = Controller->GetHiddenUnlockLayers();
+		Section(TEXT("盟约是什么"));
+		Para(TEXT("每名干员自带核心盟约与加盟约。场上不同干员（同名只算一人）数量达到门槛就激活该盟约的档位，人数越多档位越高；少数盟约也计入备战席。"), 15, TreadUI::Ink, EFontRole::SansMedium, 4, 22);
+		Para(TEXT("核心盟约（橙色）是阵容主线，效果强；加盟约（蓝色）也可由装备提供，用来补足档位。点击左侧盟约行可看每档的具体效果。"), 15, TreadUI::Ink, EFontRole::SansMedium, 4, 22);
+		Section(TEXT("层数"));
+		Para(FString::Printf(TEXT("部分盟约会在购买、合成、战斗、回合结束等时机叠加层数。层数与人数档位分开计算，层数越高效果越强。第 12 回合结束时若排名第一且已激活盟约的层数合计达到 %d，解锁 3 关高难隐秘关（第 13–15 回合）。"), Unlock),
+			15, TreadUI::Ink, EFontRole::SansMedium, 5, 22);
+		Section(TEXT("前排与后排"));
+		Para(TEXT("己方靠近中线、且有干员的一排是前排（棋盘上的亮色横带），其后为后排。敌人先攻击前排，前排全部倒下后才会攻击后排；带嘲讽的干员最先被攻击。耐打的干员放前排，输出放后排。"),
+			15, TreadUI::Ink, EFontRole::SansMedium, 5, 22);
+		Section(TEXT("三合一与晋升奖励"));
+		Para(TEXT("3 名同名同星干员自动合成升星。每次合成另得一次晋升奖励：从比当前调度中心高一阶的干员中免费三选一（可点「稍后」，奖励不会过期）。"),
+			15, TreadUI::Ink, EFontRole::SansMedium, 4, 22);
+		Section(TEXT("操作"));
+		Para(TEXT("点击棋盘上的干员（己方或敌方）查看生命、站位、装备与特质；拖动干员调整站位；点选装备库存后点击干员即可装备。"), 15, TreadUI::Ink, EFontRole::SansMedium, 4, 22);
+		return;
+	}
+
+	const FTreadM1PlayerState* Human = GetHumanPlayer();
+	const FTreadM2PactProgress* Progress = Human ? Human->Pacts.FindByPredicate([this](const FTreadM2PactProgress& P) { return P.PactId == DetailPactId; }) : nullptr;
+	const TArray<int32>& Thresholds = Progress && Progress->Thresholds.Num() > 0 ? Progress->Thresholds : Def->Thresholds;
+	const int32 ActiveTier = Progress ? Progress->ActiveTier : 0;
+	DrawBlock(Out, Geometry, Layer + 3, RefVec(Col.X, Col.Y + 2), RefVec(52, 24), Tone);
+	DrawText(Out, Geometry, Layer + 5, bCore ? TEXT("核心") : TEXT("加盟"), RefVec(Col.X + 26, Col.Y + 4), 14, TreadUI::PaperL, EFontRole::SansBold,
+		FVector2D(2000.0f, 200.0f), EHudText::Center);
+	FString Status = Progress ? FString::Printf(TEXT("当前 %d 人 · 层数 %d · %s"), Progress->Count, Progress->Stacks,
+		ActiveTier > 0 ? *FString::Printf(TEXT("已激活第 %d 档"), ActiveTier) : TEXT("未激活")) : FString(TEXT("当前 0 人 · 未激活"));
+	if (Progress && Progress->NextThreshold > 0 && ActiveTier < Thresholds.Num()) Status += FString::Printf(TEXT(" · 下一档需 %d 人"), Progress->NextThreshold);
+	{
+		// Wrap the status next to the chip so the next-tier hint is never cut.
+		const float StatusY = Col.Y;
+		Col.Y += 2;
+		Para(Status, 16, TreadUI::Ink, EFontRole::SansBlack, 2, 24, 64.0f);
+		Col.Y = FMath::Max(Col.Y, StatusY + 26.0f) + 8.0f;
+	}
+	if (Def->bCountsBench) Para(TEXT("备战席上的成员也计入人数。"), 13, InkDim, EFontRole::SansMedium, 1, 19);
+	if (Def->MaxCount > 0) Para(FString::Printf(TEXT("成员超过 %d 人时失效。"), Def->MaxCount), 13, InkDim, EFontRole::SansMedium, 1, 19);
+
+	Section(TEXT("人数档位"));
+	for (int32 Tier = 0; Tier < Thresholds.Num() && Tier < Def->TierTexts.Num(); ++Tier)
+	{
+		if (Col.Y + 24 > Col.Bottom) break;
+		const bool bReached = Tier < ActiveTier;
+		const bool bNext = Tier == ActiveTier;
+		DrawBlock(Out, Geometry, Layer + 3, RefVec(Col.X, Col.Y), RefVec(52, 24), bReached ? Tone : TreadUI::PaperDD, bReached ? 2.0f : 1.0f,
+			bNext ? TreadUI::Red : bReached ? TreadUI::Ink : TreadUI::InkA(0.55f));
+		DrawText(Out, Geometry, Layer + 5, FString::Printf(TEXT("%d 人"), Thresholds[Tier]), RefVec(Col.X + 26, Col.Y + 3), 13,
+			bReached ? TreadUI::PaperL : TreadUI::Ink, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center | EHudText::Numbers);
+		const float StartY = Col.Y;
+		Para(Def->TierTexts[Tier], 14, bReached ? TreadUI::Ink : InkDim, bReached ? EFontRole::SansBold : EFontRole::SansMedium, 5, 20, 64.0f);
+		Col.Y = FMath::Max(Col.Y, StartY + 26.0f) + 4.0f;
+	}
+	// Standing rules: the description parts that are not one of the tier texts.
+	TArray<FString> Parts;
+	Def->Description.ParseIntoArray(Parts, TEXT(" / "), true);
+	TArray<FString> Rules;
+	for (const FString& Part : Parts)
+	{
+		const FString Clean = Part.TrimStartAndEnd();
+		if (!Clean.IsEmpty() && !Def->TierTexts.Contains(Clean)) Rules.Add(Clean);
+	}
+	if (Rules.Num() > 0)
+	{
+		Section(TEXT("常驻规则"));
+		for (const FString& Rule : Rules) { Para(Rule, 14, TreadUI::Ink, EFontRole::SansMedium, 6, 20); Col.Y += 2; }
+	}
+	if (Human)
+	{
+		TArray<FString> Members;
+		const auto AddMembers = [&](const TArray<FTreadM1UnitInstance>& Units, const TCHAR* Suffix)
+		{
+			for (const FTreadM1UnitInstance& Unit : Units)
+			{
+				const FTreadM2Card* Card = Controller->FindCardData(Unit.CharacterId);
+				if (!Card || !(Card->CorePacts.Contains(DetailPactId) || Card->AdjunctPacts.Contains(DetailPactId))) continue;
+				Members.AddUnique(Controller->GetCardDisplayName(Unit.CharacterId) + Suffix);
+			}
+		};
+		AddMembers(Human->BoardUnits, TEXT(""));
+		AddMembers(Human->BenchUnits, TEXT("（备战）"));
+		Section(TEXT("我方成员"));
+		Para(JoinOr(Members, TEXT("、"), TEXT("暂无：在商店购买带此盟约的干员")), 14, Members.Num() > 0 ? TreadUI::Ink : InkDim, EFontRole::SansMedium, 3, 20);
+	}
+	DrawText(Out, Geometry, Layer + 5, TEXT("再次点击同一盟约行或「关闭」收起"), RefVec(Pos.X + 24, Pos.Y + Size.Y - 28), 12, InkDim, EFontRole::Mono,
+		FVector2D(Size.X - 48, 20.0f));
+}
+
+void UTreadM1MatchWidget::DrawUnitRewardOffer(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const
+{
+	const FTreadM1PlayerState* P = GetHumanPlayer();
+	if (!P || !Controller.IsValid() || P->UnitRewardOffer.Num() == 0) return;
+	const FLinearColor InkDim = TreadUI::InkA(0.7f);
+	if (bUnitRewardDeferred)
+	{
+		// The deferred offer waits on a chip above the bench; a click reopens it.
+		const bool bHover = UnitRewardChipButton && UnitRewardChipButton->IsHovered();
+		DrawBlock(Out, Geometry, Layer, RefVec(728, 932), RefVec(250, 32), TreadUI::WithAlpha(TreadUI::Red, 0.95f), bHover ? 3.0f : 0.0f, TreadUI::Ink, 8.0f);
+		DrawText(Out, Geometry, Layer + 1, FString::Printf(TEXT("晋升奖励待领取 ×%d  ›"), FMath::Max(1, P->UnitRewardsQueued)), RefVec(853, 937), 15,
+			TreadUI::PaperL, EFontRole::SansBlack, FVector2D(2000.0f, 200.0f), EHudText::Center | EHudText::Numbers);
+		return;
+	}
+	const float Top = UnitRewardStripTop();
+	const float X0 = 960.0f - UnitRewardStripW * 0.5f;
+	DrawPaper(Out, Geometry, Layer, RefVec(X0, Top), RefVec(UnitRewardStripW, 140), true);
+	DrawBlock(Out, Geometry, Layer + 1, RefVec(X0 + 12, Top + 8), RefVec(6, 18), TreadUI::Ochre);
+	static const TCHAR* TierNames[] = {TEXT("I"), TEXT("II"), TEXT("III"), TEXT("IV"), TEXT("V"), TEXT("VI")};
+	const FString TierName = P->UnitRewardTier >= 1 && P->UnitRewardTier <= 6 ? FString(TierNames[P->UnitRewardTier - 1]) : FString(TEXT("?"));
+	DrawText(Out, Geometry, Layer + 2, FString::Printf(TEXT("晋升奖励 // 三合一奖励 · 免费三选一 · 阶级 %s（调度中心 Lv %d + 1）"), *TierName, P->Level),
+		RefVec(X0 + 26, Top + 5), 15, TreadUI::Ink, EFontRole::SansBlack, FVector2D(UnitRewardStripW - 140.0f, 24.0f), EHudText::Numbers);
+	if (P->UnitRewardsQueued > 1)
+		DrawText(Out, Geometry, Layer + 2, FString::Printf(TEXT("另有 %d 次待领"), P->UnitRewardsQueued - 1), RefVec(X0 + UnitRewardStripW - 16, Top + 7), 13,
+			TreadUI::Red, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Right | EHudText::Numbers);
+	for (int32 Index = 0; Index < P->UnitRewardOffer.Num() && Index < 3; ++Index)
+	{
+		const FString& CharacterId = P->UnitRewardOffer[Index];
+		const FTreadM2Card* Card = Controller->FindCardData(CharacterId);
+		const float X = X0 + 16 + Index * 212;
+		const float Y = Top + 32;
+		const bool bHover = UnitRewardButtons.IsValidIndex(Index) && UnitRewardButtons[Index]->IsHovered();
+		DrawBlock(Out, Geometry, Layer + 2, RefVec(X, Y), RefVec(200, 96), TreadUI::Paper, bHover ? 3.0f : 2.0f, bHover ? TreadUI::Red : TreadUI::Ink);
+		if (!DrawCharacterImage(Out, Geometry, Layer + 3, CharacterId, RefVec(X + 4, Y + 6), RefVec(84, 84), ECharacterImage::Avatar))
+			DrawBlock(Out, Geometry, Layer + 3, RefVec(X + 4, Y + 6), RefVec(84, 84), HudTierColor(Card ? Card->OperatorTier : FString()));
+		DrawFrame(Out, Geometry, Layer + 4, RefVec(X + 4, Y + 6), RefVec(84, 84), TreadUI::Ink, 2.0f);
+		DrawText(Out, Geometry, Layer + 5, Controller->GetCardDisplayName(CharacterId), RefVec(X + 94, Y + 6), 15, TreadUI::Ink, EFontRole::SansBlack, FVector2D(100.0f, 22.0f));
+		if (Card)
+		{
+			DrawRuns(Out, Geometry, Layer + 5, LayoutScale, RefVec(X + 94, Y + 30), {
+				{ Card->OperatorTier, EFontRole::Stencil, HudTierColor(Card->OperatorTier), 17.0f },
+				{ FString::Printf(TEXT("  ¤%d"), Card->Price), EFontRole::MonoBold, TreadUI::Ochre, 13.0f } }, 0.0f, false);
+			// Pacts on up to two lines (the claim label sits right of the second line).
+			const TArray<FString> PactLines = WrapCached(JoinOr(Card->CorePacts, TEXT("、"), TEXT("—")), 12, EFontRole::SansMedium, 100.0f, 2, EHudText::None);
+			for (int32 Line = 0; Line < PactLines.Num(); ++Line)
+				DrawText(Out, Geometry, Layer + 5, PactLines[Line], RefVec(X + 94, Y + 52 + Line * 17), 12, TreadUI::Ink, EFontRole::SansMedium,
+					FVector2D(Line == 0 ? 104.0f : 60.0f, 18.0f));
+		}
+		DrawText(Out, Geometry, Layer + 5, TEXT("领取 ›"), RefVec(X + 194, Y + 74), 12, TreadUI::Red, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Right);
+	}
+	DrawButton(Out, Geometry, Layer + 2, RefVec(X0 + 16 + 3 * 212, Top + 32), RefVec(96, 44), TEXT("稍后"), FString(), EHudButton::Secondary,
+		UnitRewardLaterButton, true, 16.0f);
+	const bool bBenchFull = P->BenchUnits.Num() >= Controller->MatchState.Rules.MaxBenchSlots;
+	DrawText(Out, Geometry, Layer + 2, bBenchFull ? TEXT("备战席已满") : TEXT("进备战席"), RefVec(X0 + 16 + 3 * 212 + 48, Top + 88), 12,
+		bBenchFull ? TreadUI::Red : InkDim, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center);
+}
+
+void UTreadM1MatchWidget::DrawRowBands(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, ATreadM3BoardPresenter* Presenter) const
+{
+	if (!Controller.IsValid()) return;
+	const FTreadM1PlayerState* Human = GetHumanPlayer();
+	if (!Human) return;
+	const bool bBattle = Controller->GetPhase() == ETreadM1Phase::Battle;
+	const float Alpha = bBattle ? 0.6f : 1.0f;
+	const int32 OwnFront = FrontRowOf(Human->BoardUnits, false);
+	const TArray<FTreadM1UnitInstance>* Enemy = OpponentBoardUnits();
+	const int32 EnemyFront = Enemy ? FrontRowOf(*Enemy, true) : 3;
+	const auto RowColor = [&](int32 Row) -> FLinearColor
+	{
+		const bool bOwn = Row >= 4;
+		const FLinearColor Base = bOwn ? TreadUI::Player : TreadUI::Red;
+		const bool bFront = Row == (bOwn ? OwnFront : EnemyFront);
+		// The front row of each side is a bright band, the rows behind it a faint wash.
+		return TreadUI::WithAlpha(Base, (bFront ? 0.26f : 0.07f) * Alpha);
+	};
+	const auto Label = [&](int32 Row) -> FString
+	{
+		const bool bOwn = Row >= 4;
+		const int32 Front = bOwn ? OwnFront : EnemyFront;
+		if (Row == Front) return bOwn ? FString(TEXT("我方前排")) : FString(TEXT("敌方前排"));
+		const bool bBehind = bOwn ? Row > Front : Row < Front;
+		return bBehind && (bOwn ? Row == Front + 1 : Row == Front - 1) ? FString(TEXT("后排")) : FString();
+	};
+	if (Presenter)
+	{
+		APlayerController* PC = GetOwningPlayer();
+		if (!PC) return;
+		for (int32 Row = 0; Row < 8; ++Row)
+		{
+			TArray<FVector> Corners;
+			if (!Presenter->GetRowQuad(Row, Corners)) return;
+			TArray<FVector2f> Points;
+			bool bAll = true;
+			for (const FVector& Corner : Corners)
+			{
+				FVector2D Screen;
+				if (!UGameplayStatics::ProjectWorldToScreen(PC, Corner, Screen, true)) { bAll = false; break; }
+				const FVector2D Design = ScreenToDesign(Geometry, Screen);
+				Points.Add(FVector2f(RefVec(Design.X, Design.Y)));
+			}
+			if (!bAll || Points.Num() != 4) continue;
+			TreadUI::Poly(Out, Geometry, Layer, Points, RowColor(Row), false);
+			const FString Text = Label(Row);
+			if (!Text.IsEmpty())
+			{
+				// Label at the west end of the row (corner 0 / 3 midpoint), on an ink tab so it reads over the city.
+				const FVector2f Mid = (Points[0] + Points[3]) * 0.5f;
+				const FVector2D At(Mid.X / FMath::Max(LayoutScale, KINDA_SMALL_NUMBER), Mid.Y / FMath::Max(LayoutScale, KINDA_SMALL_NUMBER));
+				const bool bOwn = Row >= 4;
+				const bool bFront = Text.Contains(TEXT("前排"));
+				DrawBlock(Out, Geometry, Layer + 1, RefVec(At.X - 4, At.Y - 13), RefVec(bFront ? 84 : 48, 26),
+					TreadUI::WithAlpha(bOwn ? TreadUI::PlayerInk : TreadUI::RedD, 0.9f * Alpha), 0.0f, FLinearColor::Black, 6.0f);
+				DrawText(Out, Geometry, Layer + 2, Text, RefVec(At.X + 4, At.Y - 10), 14, TreadUI::WithAlpha(TreadUI::PaperL, Alpha), EFontRole::SansBlack);
+			}
+		}
+		// Centre line between the two halves.
+		TArray<FVector> Mid;
+		if (Presenter->GetRowQuad(4, Mid))
+		{
+			FVector2D A, B;
+			if (UGameplayStatics::ProjectWorldToScreen(PC, Mid[0], A, true) && UGameplayStatics::ProjectWorldToScreen(PC, Mid[1], B, true))
+			{
+				const FVector2D DA = ScreenToDesign(Geometry, A), DB = ScreenToDesign(Geometry, B);
+				TreadUI::Line(Out, Geometry, Layer + 1, FVector2f(RefVec(DA.X, DA.Y)), FVector2f(RefVec(DB.X, DB.Y)), TreadUI::WithAlpha(TreadUI::PaperL, 0.75f * Alpha), Ref(3.0f));
+			}
+		}
+		return;
+	}
+	// 2D graybox: tint whole rows over the cells and label them at the left edge.
+	for (int32 Row = 0; Row < 8; ++Row)
+	{
+		DrawBlock(Out, Geometry, Layer, RefVec(535, 216 + Row * 88), RefVec(701, 85), RowColor(Row));
+		const FString Text = Label(Row);
+		if (!Text.IsEmpty())
+			DrawText(Out, Geometry, Layer + 2, Text, RefVec(527, 242 + Row * 88), 14, TreadUI::PaperL, EFontRole::SansBlack, FVector2D(2000.0f, 200.0f), EHudText::Right | EHudText::Shadow);
+	}
+}
+
+void UTreadM1MatchWidget::DrawHiddenStageBanner(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const
+{
+	if (!Controller.IsValid() || !Controller->MatchState.bHiddenStageUnlocked) return;
+	const FTreadM1MatchState& State = Controller->MatchState;
+	const int32 Count = FMath::Max(1, Controller->GetHiddenRoundCount());
+	const int32 Current = FMath::Clamp(State.RoundIndex - State.HiddenStartRound + 1, 1, Count);
+	DrawBlock(Out, Geometry, Layer, RefVec(1160, 12), RefVec(176, 84), TreadUI::Red, 3.0f, TreadUI::Ink, 12.0f);
+	DrawText(Out, Geometry, Layer + 1, TEXT("隐秘关"), RefVec(1248, 18), 22, TreadUI::PaperL, EFontRole::SansBlack, FVector2D(2000.0f, 200.0f), EHudText::Center);
+	DrawText(Out, Geometry, Layer + 1, FString::Printf(TEXT("第 %d / %d 战 · 胜 %d"), Current, Count, State.HiddenRoundsWon), RefVec(1248, 50), 14,
+		TreadUI::PaperL, EFontRole::SansBold, FVector2D(2000.0f, 200.0f), EHudText::Center | EHudText::Numbers);
+	DrawText(Out, Geometry, Layer + 1, FString::Printf(TEXT("解锁层数 %d"), State.HiddenUnlockLayers), RefVec(1248, 72), 12, TreadUI::PaperLA(0.85f),
+		EFontRole::Mono, FVector2D(2000.0f, 200.0f), EHudText::Center | EHudText::Numbers);
 }

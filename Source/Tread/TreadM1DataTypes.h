@@ -28,7 +28,9 @@ enum class ETreadM1RoundType : uint8
 	Briefing,
 	PvE,
 	PvP,
-	Leader
+	Leader,
+	/** document/251: the three extra rounds unlocked after round 12 by the total pact layers. */
+	Hidden
 };
 
 UENUM(BlueprintType)
@@ -113,7 +115,9 @@ enum class ETreadM1RejectReason : uint8
 	ItemUnavailable,
 	EquipmentFull,
 	/** document/176: the reward offer is gone or already claimed. */
-	RewardUnavailable
+	RewardUnavailable,
+	/** document/251: no three-copy merge reward is waiting. */
+	UnitRewardUnavailable
 };
 
 USTRUCT(BlueprintType)
@@ -222,6 +226,14 @@ struct TREAD_API FTreadM1PlayerState
 	/** document/178: 5_07 counts every sale; 6_03 pays at most N times per round. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 SoldCount = 0;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 AcquireFundsCount = 0;
+	/** document/251 (Stronghold-Protocol merge reward): every three-copy combine earns a free choice of three operators
+	 *  one tier above the 调度中心 level. The current choice is UnitRewardOffer; further combines wait in UnitRewardsQueued.
+	 *  An offer stays until it is claimed (never expires with the round). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") TArray<FString> UnitRewardOffer;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 UnitRewardTier = 0;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 UnitRewardsQueued = 0;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 UnitRewardsEarned = 0;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "N1|Economy") int32 UnitRewardsClaimed = 0;
 };
 
 USTRUCT(BlueprintType)
@@ -502,4 +514,14 @@ struct TREAD_API FTreadM1MatchState
 	/** document/12: the battle is resolved and its events wait for the 3D replay; Settlement follows the replay
 	 * (or the battle cap). Health and outcomes already hold the result, so the HUD shows HealthBefore meanwhile. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Battle|Presentation") bool bBattleAwaitingPresentation = false;
+	/** document/251: rounds of this match (12, or 12 + the hidden stage once it unlocks). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") int32 TotalRounds = 12;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") bool bHiddenStageUnlocked = false;
+	/** First round of the hidden stage (13 after a full match). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") int32 HiddenStartRound = 0;
+	/** The human's total active pact layers when the base match ended (the unlock check). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") int32 HiddenUnlockLayers = 0;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") int32 HiddenRoundsWon = 0;
+	/** "" until the hidden stage ends, then "Cleared" (all rounds won) or "Partial". */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hidden|Stage") FString HiddenStageResult;
 };

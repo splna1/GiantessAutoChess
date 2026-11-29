@@ -108,6 +108,9 @@ FTreadM2Effect FTreadM2PactData::ParseEffect(const TSharedPtr<FJsonObject>& Obje
 	Effect.OnRound = static_cast<int32>(Num(Object, TEXT("onRound")));
 	Effect.Capital = static_cast<int32>(Num(Object, TEXT("capital")));
 	Effect.SingleActiveAmount = Num(Object, TEXT("singleActiveAmount"));
+	Effect.Handicap = Num(Object, TEXT("handicap"));
+	Effect.FromRound = static_cast<int32>(Num(Object, TEXT("fromRound")));
+	Effect.EveryRounds = static_cast<int32>(Num(Object, TEXT("everyRounds")));
 	return Effect;
 }
 
@@ -160,11 +163,11 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 	const TSharedPtr<FJsonObject>* ParamsObject = nullptr;
 	if (Object->TryGetObjectField(TEXT("params"), ParamsObject) && ParamsObject && ParamsObject->IsValid())
 	{
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ParamsObject)->Values)
+		for (const auto& Pair : (*ParamsObject)->Values)
 		{
 			if (Pair.Value.IsValid() && Pair.Value->Type == EJson::Number)
 			{
-				Def.Params.Add(Pair.Key, static_cast<float>(Pair.Value->AsNumber()));
+				Def.Params.Add(FString(Pair.Key), static_cast<float>(Pair.Value->AsNumber()));
 			}
 		}
 	}
@@ -194,6 +197,8 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 					Combat.PerStack = Num(Base->AsObject(), TEXT("value"));
 				}
 			}
+			// document/251: the full pact text for the HUD's click-for-details panel.
+			Def.Description = Str(Object, TEXT("description"));
 			if (const TArray<TSharedPtr<FJsonValue>>* Tiers = Array(Object, TEXT("tiers")))
 			{
 				for (const TSharedPtr<FJsonValue>& Tier : *Tiers)
@@ -462,7 +467,7 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 		{
 			if (EconomyRoot->TryGetObjectField(Pair.Key, Map) && Map)
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry : (*Map)->Values) Pair.Value->Add(Entry.Key, static_cast<int32>(Entry.Value->AsNumber()));
+				for (const auto& Entry : (*Map)->Values) Pair.Value->Add(FString(Entry.Key), static_cast<int32>(Entry.Value->AsNumber()));
 			}
 		}
 		const TSharedPtr<FJsonObject>* Shop = nullptr;
@@ -478,9 +483,9 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 			const TSharedPtr<FJsonObject>* Slots = nullptr;
 			if ((*Shop)->TryGetObjectField(TEXT("chessSlotsByLevel"), Slots) && Slots)
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry : (*Slots)->Values)
+				for (const auto& Entry : (*Slots)->Values)
 				{
-					E.ChessSlotsByLevel.Add(FCString::Atoi(*Entry.Key), static_cast<int32>(Entry.Value->AsNumber()));
+					E.ChessSlotsByLevel.Add(FCString::Atoi(*FString(Entry.Key)), static_cast<int32>(Entry.Value->AsNumber()));
 				}
 			}
 		}
@@ -575,6 +580,8 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 				Opponent.Health = static_cast<int32>(Num(Row, TEXT("health")));
 				Opponent.Behavior = Str(Row, TEXT("behavior"));
 				Opponent.TimeoutSec = static_cast<float>(Num(Row, TEXT("timeoutSec"), 45.0));
+				Opponent.AttackMul = static_cast<float>(Num(Row, TEXT("attackMul"), 1.0));
+				Opponent.HealthMul = static_cast<float>(Num(Row, TEXT("healthMul"), 1.0));
 				const TArray<TSharedPtr<FJsonValue>>* Lineup = nullptr;
 				if (Row->TryGetArrayField(TEXT("lineup"), Lineup) && Lineup)
 				{
@@ -600,6 +607,13 @@ bool FTreadM2PactData::Load(const FString& ContentDir)
 		ReadOpponents(LeaderRoot, TEXT("garrisons"), Garrisons);
 		ReadOpponents(LeaderRoot, TEXT("leaders"), Leaders);
 		DefaultLeaderId = Str(LeaderRoot, TEXT("defaultLeaderId"));
+		const TSharedPtr<FJsonObject>* Hidden = nullptr;
+		if (LeaderRoot->TryGetObjectField(TEXT("hiddenStage"), Hidden) && Hidden)
+		{
+			HiddenUnlockLayers = static_cast<int32>(Num(*Hidden, TEXT("unlockLayers"), 799));
+			ReadOpponents(*Hidden, TEXT("bosses"), HiddenBosses);
+			Version += TEXT("+hidden");
+		}
 		Version += TEXT("+leaders");
 	}
 	if (const TSharedPtr<FJsonObject> CampaignRoot = LoadJson(FPaths::Combine(Dir, TEXT("Campaign16.json")), CampaignError))

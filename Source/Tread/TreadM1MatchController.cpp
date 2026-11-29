@@ -54,6 +54,12 @@ void ATreadM1MatchController::BeginPlay()
 {
 	Super::BeginPlay();
 	LoadCampaignProgress();
+	FString SeedProgress;
+	if (FParse::Value(FCommandLine::Get(), TEXT("TreadSeedProgress="), SeedProgress))
+	{
+		// document/196: developer entry for the Warsaw travel test (stage 2 must be unlocked).
+		SetCampaignProgressForTest(FCString::Atoi(*SeedProgress));
+	}
 	FString CampaignText;
 	if (FParse::Value(FCommandLine::Get(), TEXT("TreadCampaign="), CampaignText))
 	{
@@ -194,8 +200,8 @@ void ATreadM1MatchController::BeginPlay()
 	// TreadM1GameMode that mode never ran, so -TreadM0Perf produced no report. Spawn it from here instead.
 	if (FParse::Param(FCommandLine::Get(), TEXT("TreadM0Perf")) && GetWorld())
 	{
-		bool bHasPerfActor = false;
-		for (TActorIterator<ATreadM0PerfActor> It(GetWorld()); It; ++It) { bHasPerfActor = true; break; }
+		TActorIterator<ATreadM0PerfActor> PerfIt(GetWorld());
+		const bool bHasPerfActor = PerfIt ? true : false;
 		if (!bHasPerfActor) GetWorld()->SpawnActor<ATreadM0PerfActor>();
 	}
 }
@@ -686,7 +692,12 @@ void ATreadM1MatchController::SetRoundTypeForCurrentRound()
 	{
 		MatchState.RoundType = ETreadM1RoundType::PvE;
 	}
-	else if (MatchState.RoundIndex <= 11)
+	else if (MatchState.bHiddenStageUnlocked && MatchState.RoundIndex >= MatchState.HiddenStartRound)
+	{
+		// document/251: R13-R15 hidden stage against the scripted hidden bosses.
+		MatchState.RoundType = ETreadM1RoundType::Hidden;
+	}
+	else if (MatchState.RoundIndex <= MaxRounds - 1)
 	{
 		MatchState.RoundType = ETreadM1RoundType::PvP;
 	}
@@ -756,8 +767,7 @@ FTreadM1IncomeBreakdown ATreadM1MatchController::CalculateIncome(const FTreadM1P
 			Income.Base += Player.bIsHuman ? Stage->IncomeBonus : FMath::Max(0, Stage->AiLevel - 1);
 		}
 		Income.Interest = Economy.bInterest && MatchState.Rules.InterestFundsStep > 0 ? FMath::Min(MatchState.Rules.MaxInterest, Player.Funds / MatchState.Rules.InterestFundsStep) : 0;
-		// Band 坎诺特: leftover funds carry over, +1 when at least 5 remain.
-		if (Player.Flags.Contains(TEXT("flag:CarryOverFunds")) && Player.Funds >= 5) Income.Interest += 1;
+		// document/193 (decision 3): the 坎诺特 carry-over no longer grants interest; N1's "no interest" ruling wins.
 		Income.Streak = Economy.bStreakIncome ? StreakReward(Player) : 0;
 		Income.Other = Player.PendingTraitIncome;
 		return Income;
@@ -1869,6 +1879,11 @@ void ATreadM1MatchController::RunAIPreparation()
 		{
 			ChooseReward(PlayerId, 0);
 		}
+		// 7) document/251: merge rewards - take the first operator while the bench has room (a claim can chain).
+		for (int32 Guard = 0; Guard < 8 && Player.UnitRewardOffer.Num() > 0 && Player.BenchUnits.Num() < BenchCap; ++Guard)
+		{
+			if (!ChooseUnitReward(PlayerId, 0).bAccepted) break;
+		}
 		UE_LOG(LogTemp, Display, TEXT("Tread AI %s: L%d funds=%d board=%d bench=%d shop=%d"), *PlayerId,
 			Player.Level, Player.Funds, Player.BoardUnits.Num(), Player.BenchUnits.Num(), Player.Shop.Slots.Num());
 	}
@@ -1894,7 +1909,15 @@ FTreadM1CommandResult ATreadM1MatchController::BeginPreparation(const FString& R
 		return Reject(Settlement.ReasonCode, RequestId);
 	}
 	const FTreadM1PlayerState* Human = FindPlayer(TEXT("P0"));
-	if (LivingPlayerCount() <= 1 || (Human && Human->bIsEliminated) || MatchState.RoundIndex >= MaxRounds)
+	const bool bHumanOut = Human && Human->bIsEliminated;
+	// The hidden stage keeps going while the human stands, whoever else is left (document/251).
+	bool bMatchOver = bHumanOut || MatchState.RoundIndex >= MatchState.TotalRounds ||
+		(!MatchState.bHiddenStageUnlocked && LivingPlayerCount() <= 1);
+	if (bMatchOver && !bHumanOut && !MatchState.bHiddenStageUnlocked && TryUnlockHiddenStage())
+	{
+		bMatchOver = false;
+	}
+	if (bMatchOver)
 	{
 		MatchState.PhaseTimeRemainingSec = 0.0f;
 		RecordCampaignResult();
@@ -1988,11 +2011,13 @@ FTreadM1CommandResult ATreadM1MatchController::DeployAndStartBattle(const FStrin
 	if (ActiveScriptedDef)
 	{
 		// Campaign R1-R2 / R12: every living player fights the scripted opponent instead of another player.
+		// document/251: the hidden stage is the human's alone.
 		BuildScriptedOpponent(*ActiveScriptedDef);
 		MatchState.LastBattleResult.Pairings.Reset();
+		const bool bHiddenRound = MatchState.RoundType == ETreadM1RoundType::Hidden;
 		for (const FTreadM1PlayerState& Player : MatchState.Players)
 		{
-			if (Player.bIsEliminated) continue;
+			if (Player.bIsEliminated || (bHiddenRound && !Player.bIsHuman)) continue;
 			FTreadM1BattlePairing Pairing;
 			Pairing.PlayerId = Player.PlayerId;
 			Pairing.OpponentId = ScriptedState.PlayerId;
@@ -2090,18 +2115,49 @@ FTreadM1CommandResult ATreadM1MatchController::ResolveBattle(const FString& Requ
 		// document/174: 阿戈尔 devour the unit one cell in front of them before the first exchange.
 		ApplyAgirDevour(*Left, LeftSide.Health, LeftSide.Combat);
 		ApplyAgirDevour(*Right, RightSide.Health, RightSide.Combat);
+		// document/193 (decision 1, plan b): 鸭爵 plants a weak bounty unit on the opponent's board (PvP only).
+		// document/193 (decision 2): 杜宾's bet applies (1 - handicap) health to the owner's side this round.
+		const FTreadM2Effect* LeftBet = bScripted ? nullptr : FindStrategyOp(*Left, TEXT("CoachBet"));
+		const FTreadM2Effect* RightBet = bScripted ? nullptr : FindStrategyOp(*Right, TEXT("CoachBet"));
+		const bool bLeftBet = LeftBet && CoachBetActiveThisRound(*Left);
+		const bool bRightBet = RightBet && CoachBetActiveThisRound(*Right);
+		const int32 LeftDuckIndex = bScripted ? INDEX_NONE : ApplyDucklordBounty(*Left, *Right, RightSide);
+		const int32 RightDuckIndex = bScripted ? INDEX_NONE : ApplyDucklordBounty(*Right, *Left, LeftSide);
+		if (bLeftBet) ApplyCoachBetHandicap(LeftSide, *LeftBet);
+		if (bRightBet) ApplyCoachBetHandicap(RightSide, *RightBet);
+		// document/193 (A4): Touch elite-count health boost applies before the battle (after handicap, before sync).
+		if (!bScripted)
+		{
+			ApplyEliteHealthBoost(LeftSide, *Left);
+			ApplyEliteHealthBoost(RightSide, *Right);
+		}
 		SyncBattleSide(LeftSide);
 		SyncBattleSide(RightSide);
-		// HUD bars start full for both sides; the battle drains them as units take damage (document/168).
-		BattleUnitHealth.Reset();
-		for (int32 Index = 0; Index < Left->BoardUnits.Num(); ++Index)
+		// document/193 (B5): 桑葚 opening shield on the front row, after sync so the shield array is sized.
+		if (!bScripted)
 		{
-			BattleUnitHealth.Add(Left->BoardUnits[Index].UnitInstanceId, 1.0f);
+			ApplyFrontlineShield(LeftSide, *Left);
+			ApplyFrontlineShield(RightSide, *Right);
 		}
-		for (int32 Index = 0; Index < Right->BoardUnits.Num(); ++Index)
+		// document/251: hidden-stage bosses scale their units' attack and health on top of the card stats.
+		if (bScripted && ActiveScriptedDef)
 		{
-			BattleUnitHealth.Add(Right->BoardUnits[Index].UnitInstanceId, 1.0f);
+			const float HealthMul = FMath::Max(0.1f, ActiveScriptedDef->HealthMul);
+			const float AttackMul = FMath::Max(0.1f, ActiveScriptedDef->AttackMul);
+			for (int32 Index = 0; Index < RightSide.Health.Num(); ++Index)
+			{
+				if (!FMath::IsNearlyEqual(HealthMul, 1.0f))
+				{
+					RightSide.Health[Index] = FMath::Max(1, FMath::RoundToInt(RightSide.Health[Index] * HealthMul));
+					if (RightSide.MaxHealth.IsValidIndex(Index)) RightSide.MaxHealth[Index] = RightSide.Health[Index];
+				}
+				if (RightSide.Combat.IsValidIndex(Index)) RightSide.Combat[Index].AttackMul *= AttackMul;
+			}
 		}
+		// HUD bars start full for both sides; the battle drains them as units take damage (document/168). Every pairing
+		// keeps its own entries (ResetBattleMeters cleared the maps once), so the human's bars survive later pairings.
+		for (int32 Index = 0; Index < LeftSide.Health.Num(); ++Index) NoteBattleHealth(LeftSide, Index);
+		for (int32 Index = 0; Index < RightSide.Health.Num(); ++Index) NoteBattleHealth(RightSide, Index);
 		// document/175: opening item procs (initial SP, first-lethal-hit windows).
 		ApplyBattleStartProcs(LeftSide);
 		ApplyBattleStartProcs(RightSide);
@@ -2117,8 +2173,20 @@ FTreadM1CommandResult ATreadM1MatchController::ResolveBattle(const FString& Requ
 			if (LeftSide.Alive <= 0 || RightSide.Alive <= 0) break;
 			RunBattleExchange(RightSide, LeftSide, Exchange);
 		}
+		// Heals, revives and redeploys change health outside the damage path; record where everyone ended.
+		for (int32 Index = 0; Index < LeftSide.Health.Num(); ++Index) NoteBattleHealth(LeftSide, Index);
+		for (int32 Index = 0; Index < RightSide.Health.Num(); ++Index) NoteBattleHealth(RightSide, Index);
 		const int32 LeftAlive = LeftSide.Alive;
 		const int32 RightAlive = RightSide.Alive;
+		// document/193 (decision 1): 鸭爵 bounty pays 2 funds when the planted unit is down at the end of exchanges.
+		if (LeftDuckIndex != INDEX_NONE && RightSide.Health.IsValidIndex(LeftDuckIndex) && RightSide.Health[LeftDuckIndex] <= 0)
+		{
+			Left->PendingTraitIncome += 2;
+		}
+		if (RightDuckIndex != INDEX_NONE && LeftSide.Health.IsValidIndex(RightDuckIndex) && LeftSide.Health[RightDuckIndex] <= 0)
+		{
+			Right->PendingTraitIncome += 2;
+		}
 		if (bScripted)
 		{
 			// LeaderRounds.json settlement: the player loses base health per surviving opponent unit, or a win
@@ -2136,6 +2204,7 @@ FTreadM1CommandResult ATreadM1MatchController::ResolveBattle(const FString& Requ
 				Left->PendingTraitIncome += Def.WinFunds;
 				const int32 LeaderDamage = Def.WinDamageBase + Def.WinDamagePerSurvivor * LeftAlive;
 				MatchState.ScriptedOpponentHealth = FMath::Max(0, MatchState.ScriptedOpponentHealth - LeaderDamage);
+				if (MatchState.RoundType == ETreadM1RoundType::Hidden && Left->bIsHuman) ++MatchState.HiddenRoundsWon;
 				RecordBattleEvent(ETreadM1BattleEventType::UnitDamaged, Left->PlayerId, ScriptedState.PlayerId, LeaderDamage);
 				Left->WinStreak++;
 				Left->LossStreak = 0;
@@ -2175,6 +2244,9 @@ FTreadM1CommandResult ATreadM1MatchController::ResolveBattle(const FString& Requ
 		Winner->LossStreak = 0;
 		Loser->LossStreak++;
 		Loser->WinStreak = 0;
+		// document/193 (decision 2): winning a 杜宾 bet round pays the strategy's reward (4 funds).
+		if (bLeftBet && Winner == Left) Left->PendingTraitIncome += FMath::RoundToInt(LeftBet->BaseValue);
+		if (bRightBet && Winner == Right) Right->PendingTraitIncome += FMath::RoundToInt(RightBet->BaseValue);
 		FTreadM1BattleOutcome WinnerOutcome;
 		WinnerOutcome.PlayerId = Winner->PlayerId;
 		WinnerOutcome.Outcome = TEXT("Win");
@@ -2271,9 +2343,10 @@ FTreadM1CommandResult ATreadM1MatchController::SettleRound(const FString& Reques
 		}
 		const FTreadM1IncomeBreakdown IncomeBreakdown = CalculateIncome(Player);
 		const int32 Income = IncomeBreakdown.Base + IncomeBreakdown.Interest + IncomeBreakdown.Streak + IncomeBreakdown.Other;
-		if (HasN1Economy() && PactData->Economy.bLeftoverFundsLost && !Player.Flags.Contains(TEXT("flag:CarryOverFunds")))
+		if (HasN1Economy() && PactData->Economy.bLeftoverFundsLost)
 		{
-			Player.Funds = 0;
+			// document/193 (decision 3): 坎诺特 carries leftover funds but only up to 5 (interest removed).
+			Player.Funds = Player.Flags.Contains(TEXT("flag:CarryOverFunds")) ? FMath::Min(Player.Funds, 5) : 0;
 		}
 		Player.Funds += Income;
 		// Trait/pact funds promised during the round are paid exactly once, here, as IncomeBreakdown.Other.
@@ -3036,7 +3109,8 @@ bool ATreadM1MatchController::RunDeterministicSelfTest(const FString& OutputPath
 				if (!HasN1Economy()) ApplyExperience(ExpectedExperience, 2);
 				// N1 (Stronghold-Protocol): leftover funds are lost at settlement unless a band carries them over.
 				const bool bKeepsFunds = !HasN1Economy() || !PactData->Economy.bLeftoverFundsLost || After.Flags.Contains(TEXT("flag:CarryOverFunds"));
-				const int32 Kept = bKeepsFunds ? Before.Funds : 0;
+				// document/193 (decision 3): 坎诺特 carries over at most 5 funds (interest removed).
+				const int32 Kept = bKeepsFunds ? (After.Flags.Contains(TEXT("flag:CarryOverFunds")) ? FMath::Min(Before.Funds, 5) : Before.Funds) : 0;
 				bEconomy &= !After.bIsEliminated && After.Funds == Kept + Income.Base + Income.Interest + Income.Streak + Income.Other &&
 					After.Level == ExpectedExperience.Level && After.Experience == ExpectedExperience.Experience;
 			}
